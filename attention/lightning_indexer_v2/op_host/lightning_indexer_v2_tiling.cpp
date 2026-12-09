@@ -20,6 +20,7 @@
 #include "log/log.h"
 #include "lightning_indexer_v2_tiling.h"
 #include "../op_kernel/lightning_indexer_v2_metadata.h"
+#include "../op_kernel/lightning_indexer_v2_metadata_arch20.h"
 #include "../op_kernel/lightning_indexer_v2_template_tiling_key.h"
 #include "lightning_indexer_v2_tiling_info_parser.h"
 
@@ -185,7 +186,7 @@ ge::graphStatus LIV2InfoParser::GetNpuInfo()
     socVersion_ = liV2AscendcPlatform.GetSocVersion();
     npuArch_ = liV2AscendcPlatform.GetCurNpuArch();
     if ((npuArch_ != NpuArch::DAV_2201) && (npuArch_ != NpuArch::DAV_3510) && (npuArch_ != NpuArch::DAV_9201) &&
-        (npuArch_ != NpuArch::DAV_9202)) {
+        (npuArch_ != NpuArch::DAV_9202) && (npuArch_ != NpuArch::DAV_2002)) {
         REPORT_PREDEFINED_ERR_MSG(
             "EZ3002", (std::vector<const char*>{"optype", "opskernel", "reason"}),
             (std::vector<const char*>{
@@ -412,11 +413,13 @@ ge::graphStatus LIV2InfoParser::GetAndCheckInOutDataType()
                     LIV2DataTypeToSerialString(inputQType_) + " and " + LIV2DataTypeToSerialString(inputKType_),
                     "The dtype of q and k must be same"),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(((inputQType_ != ge::DT_FLOAT16) && (inputQType_ != ge::DT_BF16)),
+    OP_CHECK_IF(((inputQType_ != ge::DT_FLOAT16) && (inputQType_ != ge::DT_BF16)) ||
+                    (npuArch_ == NpuArch::DAV_2002 && (inputQType_ != ge::DT_FLOAT16 || inputKType_ != ge::DT_FLOAT16)),
                 OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(
                     opName_, "q and k",
                     LIV2DataTypeToSerialString(inputQType_) + " and " + LIV2DataTypeToSerialString(inputKType_),
-                    "The dtype of q and k must be float16 or bfloat16"),
+                    npuArch_ == NpuArch::DAV_2002 ? "The dtype of q and k must be float16 on Ascend310P" :
+                                                    "The dtype of q and k must be float16 or bfloat16"),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF((weightsType_ != ge::DT_FLOAT),
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(opName_, "w", LIV2DataTypeToSerialString(weightsType_).c_str(),
@@ -844,6 +847,9 @@ ge::graphStatus LIV2InfoParser::GetS1Size()
 {
     if (qLayout_ == DataLayout::BSND) {
         s1Size_ = liV2Params_.query.shape->GetStorageShape().GetDim(1);
+    } else if (npuArch_ == NpuArch::DAV_2002 && qLayout_ == DataLayout::TND) {
+        // Arch20 consumes T directly for output coverage and B=0/T=0 rejection.
+        s1Size_ = liV2Params_.query.shape->GetStorageShape().GetDim(0);
     } else if (liV2Params_.candidateTopkBlocks != nullptr &&
                *liV2Params_.candidateTopkBlocks != CANDIDATE_TOPK_BLOCKS_OFF) {
         // TND + candidate source 时取 query.dim0 作为 s1Size：该值供 kernel ProcessInvalid 的
@@ -875,6 +881,7 @@ ge::graphStatus LIV2InfoParser::GetAndCheckBlockSize()
 ge::graphStatus LIV2InfoParser::CheckBlockCount()
 {
     int32_t blockCount_ = static_cast<uint32_t>(liV2Params_.key.shape->GetStorageShape().GetDim(0));
+    physicalBlockNum_ = static_cast<uint32_t>(blockCount_);
     OP_CHECK_IF(
         (blockCount_ == 0),
         OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(opName_, "k", ToStringRaw(liV2Params_.key.shape->GetStorageShape()),
@@ -1130,8 +1137,10 @@ ge::graphStatus LIV2InfoParser::ValidateInputShapesMatch()
                     return ge::GRAPH_FAILED);
     }
     platform_ascendc::PlatformAscendC metadataPlatform(platformInfo_);
-    const int64_t metadataSize =
-        GetLiV2MetadataSize(metadataPlatform.GetCoreNumAic(), metadataPlatform.GetCoreNumAiv());
+    const int64_t metadataSize = npuArch_ == NpuArch::DAV_2002 ?
+        static_cast<int64_t>(Li20Fix2AlignedWords(metadataPlatform.CalcTschBlockDim(
+            metadataPlatform.GetCoreNumAiv(), metadataPlatform.GetCoreNumAic(), metadataPlatform.GetCoreNumAiv()))) :
+        static_cast<int64_t>(GetLiV2MetadataSize(metadataPlatform.GetCoreNumAic(), metadataPlatform.GetCoreNumAiv()));
     // -----------------------check metadata-------------------
     OP_CHECK_IF(
         ((liV2Params_.metadata.tensor != nullptr) && (liV2Params_.metadata.tensor->GetShapeSize() != metadataSize)),
@@ -1184,9 +1193,53 @@ void LIV2InfoParser::GenerateInfo(LIV2TilingInfo& liInfo)
     } else {
         liInfo.keyStride0 = 0; // 非PA无需使用stride
     }
+    liInfo.physicalBlockNum = physicalBlockNum_;
 
     liInfo.inputQLayout = qLayout_;
     liInfo.inputKLayout = kLayout_;
+}
+
+static ge::graphStatus CheckArch20ProductionContract(const LIV2TilingInfo& info)
+{
+    const auto& params = info.opParamInfo;
+    OP_CHECK_IF(info.bSize == 0U || info.bSize > LI20FIX2_MAX_BATCH,
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(info.opName, "batch", std::to_string(info.bSize),
+                                                      "Ascend310P requires B in [1,32]"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(info.s1Size == 0U || info.s1Size > LI20FIX2_MAX_QUERY_TOKENS,
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(info.opName, "T", std::to_string(info.s1Size),
+                                                      "Ascend310P requires T in [1,1024]"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(info.inputQLayout != DataLayout::TND || info.inputKLayout != DataLayout::PA_BBND ||
+                    info.n1Size != 4U || info.n2Size != 1U || info.gSize != 4U ||
+                    info.qkHeadDim != 128U || info.topk != 512U || info.maskMode != 3 ||
+                    info.cmpRatio != 4 || info.returnValue != 0U ||
+                    info.candidateTopkBlocks != CANDIDATE_TOPK_BLOCKS_OFF,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    info.opName, "production contract",
+                    "Ascend310P only supports FP16 4Q/1K D128 Top512 TND/PA_BBND mask3 cmp4 return0"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(info.blockSize != 128 && info.blockSize != 160,
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(info.opName, "B_li", std::to_string(info.blockSize),
+                                                      "Ascend310P only supports B_li=128 or 160"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(info.maxBlockNumPerBatch == 0U || info.maxBlockNumPerBatch > 128U,
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(info.opName, "block_table pages",
+                                                      std::to_string(info.maxBlockNumPerBatch),
+                                                      "Ascend310P requires 1..128 logical pages per request"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(params.cuSeqlensQ.tensor == nullptr || params.sequsedK.tensor == nullptr ||
+                    params.cmpResidualK.tensor == nullptr || params.blockTable.tensor == nullptr ||
+                    params.metadata.tensor == nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    info.opName, "required inputs", "cuQ/sequsedK/cmpResidualK/blockTable/metadata are mandatory on Ascend310P"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(params.cuSeqlensK.tensor != nullptr || params.sequsedQ.tensor != nullptr ||
+                    params.outputIdxOffset.tensor != nullptr,
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                    info.opName, "optional inputs", "cuK/sequsedQ/outputIdxOffset are not in the Ascend310P production contract"),
+                return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus LIV2InfoParser::ParseAndCheck(LIV2TilingInfo& liInfo)
@@ -1217,6 +1270,9 @@ ge::graphStatus LIV2InfoParser::ParseAndCheck(LIV2TilingInfo& liInfo)
 
     GenerateInfo(liInfo);
 
+    if (npuArch_ == NpuArch::DAV_2002 && CheckArch20ProductionContract(liInfo) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -1297,6 +1353,7 @@ ge::graphStatus LightningIndexerV2Tiling::DoTiling(LIV2TilingInfo* tilingInfo)
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
     const bool cubeFillVectorFastArch22 = LiV2CanUseFastMetadataArch22(context_, *tilingInfo);
     const bool fastCandidate = cubeFillVectorFastArch22 || LiV2CanUseFastMetadata(context_, *tilingInfo);
+    const bool isArch20 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2002;
     uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
     context_->SetBlockDim(blockDim);
 
@@ -1313,7 +1370,10 @@ ge::graphStatus LightningIndexerV2Tiling::DoTiling(LIV2TilingInfo* tilingInfo)
     constexpr uint32_t S1_BASE_SIZE = 8;              // S1轴基本块的大小
     constexpr uint32_t TOPK_MAX_SIZE = 8192;          // TopK选取个数
     uint64_t workspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
-    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 || ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201 ||
+    if (isArch20) {
+        // Compact partial values + indices, followed by the 32B/core soft barrier.
+        workspaceSize += Li20Fix2PartialWorkspaceBytes(blockDim) + Li20Fix2BarrierWords(blockDim) * sizeof(int32_t) + 32U;
+    } else if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 || ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9201 ||
         ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_9202) {
         constexpr uint32_t li3510S1Base = 4;
         constexpr uint32_t li3510S2Base = 128;
@@ -1347,6 +1407,39 @@ ge::graphStatus LightningIndexerV2Tiling::DoTiling(LIV2TilingInfo* tilingInfo)
     liV2WorkSpaces[0] = workspaceSize;
 
     // -------------set tilingdata-----------------
+    if (isArch20) {
+        matmul_tiling::MatmulApiTiling mm(ascendcPlatform);
+        mm.SetAType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
+                    matmul_tiling::DataType::DT_FLOAT16, false);
+        mm.SetBType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
+                    matmul_tiling::DataType::DT_FLOAT16, true);
+        mm.SetCType(matmul_tiling::TPosition::VECIN, matmul_tiling::CubeFormat::NZ,
+                    matmul_tiling::DataType::DT_FLOAT);
+        mm.SetOrgShape(128, 128, 128);
+        mm.SetShape(128, 128, 128);
+        mm.EnableBias(false);
+        mm.SetFixSplit(128, 128, 64);
+        mm.SetBufferSpace(-1, -1, -1);
+        AscendC::tiling::TCubeTiling rawMmTiling;
+        if (mm.GetTiling(rawMmTiling) != 0) {
+            OP_LOGE_WITHOUT_REPORT("LightningIndexerV2", "Ascend310P MatmulApiTiling failed");
+            return ge::GRAPH_FAILED;
+        }
+        // SetFixSplit does not generate the required K split on this SDK.
+        rawMmTiling.baseK = 64;
+        rawMmTiling.stepKa = 2;
+        rawMmTiling.stepKb = 2;
+        OP_CHECK_IF(rawMmTiling.usedCoreNum != 1 || rawMmTiling.singleCoreM != 128 ||
+                        rawMmTiling.singleCoreN != 128 || rawMmTiling.singleCoreK != 128 ||
+                        rawMmTiling.baseM != 128 || rawMmTiling.baseN != 128 ||
+                        rawMmTiling.baseK != 64 || rawMmTiling.stepKa != 2 ||
+                        rawMmTiling.stepKb != 2,
+                    OP_LOGE_WITHOUT_REPORT("LightningIndexerV2", "Unexpected Ascend310P Matmul tiling after explicit override"),
+                    return ge::GRAPH_FAILED);
+        tilingData_.set_mmTiling(reinterpret_cast<uint8_t*>(&rawMmTiling));
+    }
+    tilingData_.set_physicalBlockNum(tilingInfo->physicalBlockNum);
+    tilingData_.set_arch20Contract(isArch20 ? 1U : 0U);
     tilingData_.set_fastPathCandidate(fastCandidate ? 1U : 0U);
     tilingData_.set_bSize(tilingInfo->bSize);
     tilingData_.set_s2Size(tilingInfo->s2Size);

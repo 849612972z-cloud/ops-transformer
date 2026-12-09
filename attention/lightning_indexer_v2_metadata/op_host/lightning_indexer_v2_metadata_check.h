@@ -20,6 +20,7 @@
 #include "opdev/data_type_utils.h"
 #include "opdev/tensor_view_utils.h"
 #include "../../lightning_indexer_v2/op_kernel/lightning_indexer_v2_metadata.h"
+#include "../../lightning_indexer_v2/op_kernel/lightning_indexer_v2_metadata_arch20.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,13 @@ inline constexpr int64_t LI_V2_NUM_HEADS_Q_LOWER_BOUND = 1;
 inline constexpr int64_t LI_V2_NUM_HEADS_Q_UPPER_BOUND = 64;
 inline constexpr int64_t LI_V2_TOPK_LOWER_BOUND = 1;
 inline constexpr int64_t LI_V2_TOPK_UPPER_BOUND = 8192;
+
+inline bool IsAscend310PLiV2(const std::string& socVersion)
+{
+    return socVersion.find("Ascend310P") != std::string::npos ||
+           socVersion.find("ascend310p") != std::string::npos ||
+           socVersion.find("DAV_2002") != std::string::npos || socVersion == "2002";
+}
 
 inline bool IsTensorExistLiV2(const aclTensor* tensor)
 {
@@ -119,6 +127,16 @@ aclnnStatus CheckSingleParamLiV2(int64_t numHeadsQ, int64_t numHeadsK, int64_t h
                                  const char* layoutKOptional, int64_t maskMode, int64_t cmpRatio, uint32_t aicCoreNum,
                                  uint32_t aivCoreNum, const std::string& socVersion)
 {
+    if (IsAscend310PLiV2(socVersion) &&
+        (numHeadsQ != 4 || numHeadsK != 1 || headDim != 128 || topk != 512 || batchSize < 1 || batchSize > 32 ||
+         maxSeqlenQ != -1 || maxSeqlenK != -1 || layoutQOptional == nullptr || layoutKOptional == nullptr ||
+         strcmp(layoutQOptional, "TND") != 0 || strcmp(layoutKOptional, "PA_BBND") != 0 || maskMode != 3 ||
+         cmpRatio != 4)) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            LI_V2_ACLNN_OP_NAME, "Ascend310P attributes",
+            "Require B[1,32], 4Q/1K, D128, Top512, TND/PA_BBND, mask3 and cmp4");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     // num_heads_q 校验
     if (numHeadsQ < LI_V2_NUM_HEADS_Q_LOWER_BOUND || numHeadsQ > LI_V2_NUM_HEADS_Q_UPPER_BOUND) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(LI_V2_ACLNN_OP_NAME, "num_heads_q", std::to_string(numHeadsQ),
@@ -285,7 +303,7 @@ aclnnStatus CheckConsistencyLiV2(int64_t batchSize, const aclTensor* cuSeqlensQO
                                  const aclTensor* cuSeqlensKOptional, const aclTensor* sequsedQOptional,
                                  const aclTensor* sequsedKOptional, const aclTensor* cmpResidualKOptional,
                                  const char* layoutQOptional, const char* layoutKOptional, const aclTensor* metadata,
-                                 uint32_t aicCoreNum, uint32_t aivCoreNum)
+                                 uint32_t aicCoreNum, uint32_t aivCoreNum, const std::string& socVersion)
 {
     int64_t dimNum = -1;
     aclDataType dataType = aclDataType::ACL_DT_UNDEFINED;
@@ -373,12 +391,14 @@ aclnnStatus CheckConsistencyLiV2(int64_t batchSize, const aclTensor* cuSeqlensQO
                                                   "The dtype of metadata must be int32");
             return ACLNN_ERR_PARAM_INVALID;
         }
-        // 校验 metadata 元素数
-        if (metadata->GetViewShape().GetDim(0) !=
-            static_cast<int64_t>(optiling::GetLiV2MetadataSize(aicCoreNum, aivCoreNum))) {
+        // 校验 metadata 元素数；310P 使用 runtime CalcTschBlockDim 对应的 v2 定长。
+        const int64_t expectedMetadataWords = IsAscend310PLiV2(socVersion) ?
+            static_cast<int64_t>(optiling::Li20Fix2AlignedWords(aicCoreNum)) :
+            static_cast<int64_t>(optiling::GetLiV2MetadataSize(aicCoreNum, aivCoreNum));
+        if (metadata->GetViewShape().GetDim(0) != expectedMetadataWords) {
             OP_LOGE_FOR_INVALID_SHAPESIZE(
                 LI_V2_ACLNN_OP_NAME, "metadata", std::to_string(metadata->GetViewShape().GetDim(0)).c_str(),
-                std::to_string(optiling::GetLiV2MetadataSize(aicCoreNum, aivCoreNum)).c_str());
+                std::to_string(expectedMetadataWords).c_str());
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
@@ -410,6 +430,13 @@ aclnnStatus CheckConsistencyLiV2(int64_t batchSize, const aclTensor* cuSeqlensQO
                 LI_V2_ACLNN_OP_NAME, keySource, std::to_string(GetRawShapeSizeLiV2(keySource, keyBatchSize)),
                 "The batch_size obtained from query should be the same as that obtained from key");
         }
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (IsAscend310PLiV2(socVersion) &&
+        (queryBatchSize < 1 || queryBatchSize > 32 || batchSize != queryBatchSize)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            LI_V2_ACLNN_OP_NAME, "batch_size", std::to_string(batchSize),
+            "Ascend310P batch_size must match cuQ/sequsedK shapes and be in [1,32]");
         return ACLNN_ERR_PARAM_INVALID;
     }
     // 校验TND场景q维度一致性
@@ -477,9 +504,20 @@ aclnnStatus ParamsCheckLiV2(const aclTensor* cuSeqlensQOptional, const aclTensor
                              layoutKOptional, metadata);
     CHECK_RET(ret == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
 
+    if (IsAscend310PLiV2(socVersion) &&
+        (IsTensorExistLiV2(cuSeqlensKOptional) || IsTensorExistLiV2(sequsedQOptional))) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            LI_V2_ACLNN_OP_NAME, "cu_seqlens_k/seqused_q",
+            "Ascend310P metadata does not accept cu_seqlens_k or seqused_q");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    // cuQ is device-resident. Its final value (T) is validated by the AICPU
+    // producer, which rejects T=0/T>1024 without a host synchronization.
+
     ret =
         CheckConsistencyLiV2(batchSize, cuSeqlensQOptional, cuSeqlensKOptional, sequsedQOptional, sequsedKOptional,
-                             cmpResidualKOptional, layoutQOptional, layoutKOptional, metadata, aicCoreNum, aivCoreNum);
+                             cmpResidualKOptional, layoutQOptional, layoutKOptional, metadata, aicCoreNum, aivCoreNum,
+                             socVersion);
     CHECK_RET(ret == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
 
     return ACLNN_SUCCESS;

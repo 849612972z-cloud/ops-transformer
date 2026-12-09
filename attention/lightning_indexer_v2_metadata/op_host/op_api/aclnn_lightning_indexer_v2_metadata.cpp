@@ -13,6 +13,8 @@
  *\brief
  */
 
+#include <algorithm>
+
 #include "aclnn_lightning_indexer_v2_metadata.h"
 #include "acl/acl_rt.h"
 #include "aclnn/aclnn_base.h"
@@ -62,6 +64,7 @@ aclnnStatus aclnnLightningIndexerV2MetadataGetWorkspaceSize(
     CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
 
     const op::PlatformInfo& npuInfo = op::GetCurrentPlatformInfo();
+    const std::string socVersion = npuInfo.GetSocLongVersion();
     uint32_t aicCoreNum = 0;
     uint32_t aivCoreNum = 0;
     if (aclrtGetResInCurrentThread(ACL_RT_DEV_RES_CUBE_CORE, &aicCoreNum) != ACL_SUCCESS) {
@@ -70,7 +73,20 @@ aclnnStatus aclnnLightningIndexerV2MetadataGetWorkspaceSize(
     if (aclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, &aivCoreNum) != ACL_SUCCESS) {
         aivCoreNum = npuInfo.GetVectorCoreNum();
     }
-    const std::string socVersion = npuInfo.GetSocLongVersion();
+    if (IsAscend310PLiV2(socVersion)) {
+        // 310P fuse grid: metadata C must follow the arch20 main operator's fuse grid.
+        // Measured on this host: torch device attributes report cube=8 / vector=7, while the
+        // raw-launch probe measured CalcTschBlockDim(8, 8, 8) = 8. The fuse grid therefore
+        // takes max(cube, vector); the value is not hardcoded and comes from the current
+        // thread's device resources (fallback: platform info).
+        const uint32_t runtimeBlockDim = std::max(aicCoreNum, aivCoreNum);
+        if (runtimeBlockDim == 0U) {
+            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_PARAM_INVALID, "310P runtime block dim must be larger than 0");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+        aicCoreNum = runtimeBlockDim;
+        aivCoreNum = runtimeBlockDim;
+    }
 
     auto ret = ParamsCheckLiV2(cuSeqlensQOptional, cuSeqlensKOptional, sequsedQOptional, sequsedKOptional,
                                cmpResidualKOptional, numHeadsQ, numHeadsK, headDim, topk, batchSize, maxSeqlenQ,

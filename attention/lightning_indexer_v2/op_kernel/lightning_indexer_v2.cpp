@@ -16,7 +16,11 @@
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #include "lightning_indexer_v2_template_tiling_key.h"
-#if (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)) || (__CCE_AICORE__ == 310)
+// 2002 defines LIV2TilingData explicitly before the arch20 header consumes it.
+#include "lightning_indexer_v2_tiling_data.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#include "arch20/lightning_indexer_v2_kernel_arch20.h"
+#elif (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)) || (__CCE_AICORE__ == 310)
 #include "arch35/lightning_indexer_v2_kernel_arch35.h"
 #else
 #include "arch22/lightning_indexer_v2_kernel_arch22.h"
@@ -47,7 +51,7 @@
             return; \
         } \
     } while (0)
-#elif defined(__NPU_ARCH__) && !(__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+#elif defined(__NPU_ARCH__) && !(__NPU_ARCH__ == 3510 || __NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202 || __NPU_ARCH__ == 2002)
 #include "arch22/lightning_indexer_v2_kernel_fast_arch22.h"
 #define INVOKE_LI_V2_FAST(...) \
     do { \
@@ -72,7 +76,15 @@
 #define INVOKE_LI_V2_FAST(...)
 #endif
 
+using namespace AscendC;
+using namespace optiling;
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2002)
 using namespace LIV2Kernel;
+#endif
+
+// Production device entry stays on the default MIX task type. __cube__ is only
+// valid for raw-launch probes, not for a TBE kernel entry.
+#define LI_V2_GLOBAL_KERNEL __global__ __aicore__
 
 #define INVOKE_LI_NO_KFC_OP_IMPL(templateClass, ...) \
     do { \
@@ -102,8 +114,13 @@ using namespace LIV2Kernel;
         op.Process(); \
     } while (0)
 
+// This op registers ASCENDC_TPL_* template tiling keys, so TBE generates the
+// wrapper call as lightning_indexer_v2<TEMPLATE_PARAMS>(...). The entry must stay
+// a template; a non-template extern "C" entry makes the generated call parse as a
+// pointer/integer comparison. __aicore__ keeps the default MIX task type on 310P
+// so Cube Matmul is available, without __cube__ (invalid on a TBE entry).
 template <int DT_Q, int DT_K, int DT_OUT, int PAGE_ATTENTION, int LAYOUT_T, int K_LAYOUT_T, int DT_W_FLAG>
-__global__ __aicore__ void lightning_indexer_v2(
+LI_V2_GLOBAL_KERNEL void lightning_indexer_v2(
     __gm__ uint8_t* q, __gm__ uint8_t* k, __gm__ uint8_t* w, __gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* cuSeqlensK,
     __gm__ uint8_t* sequsedQ, __gm__ uint8_t* sequsedK, __gm__ uint8_t* cmpResidualK, __gm__ uint8_t* blocktable,
     __gm__ uint8_t* outputIdxOffset, __gm__ uint8_t* metadata, __gm__ uint8_t* sparseIndices,
@@ -113,6 +130,19 @@ __global__ __aicore__ void lightning_indexer_v2(
 {
     TPipe tPipe;
     __gm__ uint8_t* user = GetUserWorkspace(workspace);
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+    if (ORIG_DTYPE_Q == DT_FLOAT16) {
+        // Registers the 2002 device tiling struct from lightning_indexer_v2_tiling_data.h
+        // as the default before the GET_TILING_DATA macro expands.
+        REGISTER_TILING_DEFAULT(LIV2TilingData);
+        GET_TILING_DATA_WITH_STRUCT(LIV2TilingData, tiling_data_in, tiling);
+        LIV2Arch20::LiV2Arch20Main op;
+        op.Init(q, k, w, cuSeqlensQ, sequsedK, cmpResidualK, blocktable, metadata,
+                sparseIndices, user, &tiling_data_in, &tPipe);
+        op.Process();
+    }
+    return;
+#else
 #if (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202))
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
 #else
@@ -136,4 +166,5 @@ __global__ __aicore__ void lightning_indexer_v2(
                                     LI_V2_LAYOUT(LAYOUT_T), LI_V2_LAYOUT(K_LAYOUT_T), true);
 #endif
     }
+#endif
 }

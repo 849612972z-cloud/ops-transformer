@@ -14,10 +14,22 @@ from cann_ops_transformer.op_builder import OpBuilder, get_as_library
 
 
 LI_METADATA_ALIGNMENT = 1024
+LI20FIX2_DYNAMIC_WORDS_BASE = 832
 
 
 def _calculate_metadata_size(device=None):
     properties = torch.npu.get_device_properties(device)
+    device_name = str(getattr(properties, "name", "")).upper()
+    if not device_name:
+        device_name = str(torch.npu.get_device_name(device)).upper()
+    if "310P" in device_name:
+        core_num = int(properties.vector_core_num)
+        dynamic_words = LI20FIX2_DYNAMIC_WORDS_BASE + 8 * core_num
+        return (
+            (dynamic_words + LI_METADATA_ALIGNMENT - 1)
+            // LI_METADATA_ALIGNMENT
+            * LI_METADATA_ALIGNMENT
+        )
     core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
     return (
         (core_size + LI_METADATA_ALIGNMENT - 1)
@@ -257,6 +269,10 @@ def lightning_indexer_metadata(
     dispatcher implementation for NPU.zhe
     'PrivateUse1' is the combine key for custom NPU backends.
     """
+    if batch_size is not None and batch_size <= 0:
+        raise ValueError("lightning_indexer_metadata requires B > 0")
+    if cu_seqlens_q is not None and cu_seqlens_q.numel() < 2:
+        raise ValueError("lightning_indexer_metadata requires cu_seqlens_q.numel() >= 2")
     batch_size = 0 if batch_size is None else batch_size
     max_seqlen_q = -1 if max_seqlen_q is None else max_seqlen_q
     max_seqlen_k = -1 if max_seqlen_k is None else max_seqlen_k

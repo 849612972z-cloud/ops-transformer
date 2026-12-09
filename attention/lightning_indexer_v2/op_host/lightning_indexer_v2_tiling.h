@@ -121,13 +121,19 @@ TILING_DATA_FIELD_DEF(uint32_t, batchSupperFlag)
 TILING_DATA_FIELD_DEF(uint32_t, keyStride0)
 TILING_DATA_FIELD_DEF(uint32_t, returnValue)
 // ---- candidate (two-level topk)：仅尾部追加，既有字段偏移不变（arch35 kernel 无感）----
-TILING_DATA_FIELD_DEF(int32_t, candidateTopkBlocks) // -1=off；有效值 (0,2048] 且 64 的倍数
-TILING_DATA_FIELD_DEF(uint32_t, candidateBlockSize) // [2,64] 2 的幂，默认 8
+// -1=off；有效值 (0,2048] 且 64 的倍数
+TILING_DATA_FIELD_DEF(int32_t, candidateTopkBlocks)
+// [2,64] 2 的幂，默认 8
+TILING_DATA_FIELD_DEF(uint32_t, candidateBlockSize)
 TILING_DATA_FIELD_DEF(uint32_t, batchInvariant)
 TILING_DATA_FIELD_DEF(uint32_t, fastPathCandidate)
-TILING_DATA_FIELD_DEF(uint32_t, s1BaseSize) // fast模版自适应 s1BaseSize(N1泛化)
+// fast模版自适应 s1BaseSize(N1泛化)
+TILING_DATA_FIELD_DEF(uint32_t, s1BaseSize)
 TILING_DATA_FIELD_DEF(uint32_t, aicNum)
 TILING_DATA_FIELD_DEF(uint32_t, aivNum)
+TILING_DATA_FIELD_DEF(uint32_t, physicalBlockNum)
+TILING_DATA_FIELD_DEF(uint32_t, arch20Contract)
+TILING_DATA_FIELD_DEF_ARR(uint8_t, sizeof(AscendC::tiling::TCubeTiling), mmTiling)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(LightningIndexerV2, LIV2TilingData)
 
@@ -195,6 +201,7 @@ public:
     uint32_t batchSupperFlag = 0;
     uint32_t returnValue = 0;
     uint32_t keyStride0 = 0;
+    uint32_t physicalBlockNum = 0;
     std::vector<uint32_t> keyStridesVec;
     // candidate (two-level topk)
     int32_t candidateTopkBlocks = CANDIDATE_TOPK_BLOCKS_OFF;
@@ -283,6 +290,7 @@ public:
     ge::DataType outputType_ = ge::DT_FLOAT16;
     ge::DataType valuesOutType_ = ge::DT_FLOAT16;
     std::vector<uint32_t> keyStridesVec_;
+    uint32_t physicalBlockNum_ = 0;
     std::vector<uint32_t> keyDequantScaleStridesVec_;
 };
 

@@ -9,6 +9,7 @@
  */
 
 #include "lightning_indexer_v2_metadata_aicpu.h"
+#include "lightning_indexer_v2_metadata_arch20.h"
 #include <cstdio>
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,38 @@ uint32_t LightningIndexerV2MetadataCpuKernel::Compute(CpuKernelContext& ctx)
         return KERNEL_STATUS_PARAM_INVALID;
     }
     const auto soc = ProcessSocVersion();
+    if (soc == ValidSocVersion::ASCEND310P) {
+        const bool hasSequsedQ = sequsedQ_ != nullptr && sequsedQ_->GetData() != nullptr;
+        const bool hasCuSeqlensK = cuSeqlensK_ != nullptr && cuSeqlensK_->GetData() != nullptr;
+        if (aicCoreNum_ != aivCoreNum_ || hasSequsedQ || hasCuSeqlensK || cuSeqlensQ_ == nullptr ||
+            sequsedK_ == nullptr || cmpResidualK_ == nullptr) {
+            KERNEL_LOG_ERROR("Ascend310P requires runtime C, cuQ/sequsedK/residual, and no seqused_q/cu_seqlens_k");
+            return KERNEL_STATUS_PARAM_INVALID;
+        }
+        Li20Fix2ProducerInput input{};
+        input.cuSeqlensQ = static_cast<const int32_t*>(cuSeqlensQ_->GetData());
+        input.sequsedK = static_cast<const int32_t*>(sequsedK_->GetData());
+        input.cmpResidualK = static_cast<const int32_t*>(cmpResidualK_->GetData());
+        input.batchSize = static_cast<uint32_t>(batchSize_);
+        input.coreNum = aicCoreNum_;
+        input.metadataCapacityWords = static_cast<uint64_t>(metadata_->NumElements());
+        input.numHeadsQ = numHeadsQ_;
+        input.numHeadsK = numHeadsK_;
+        input.headDim = headDim_;
+        input.topk = topk_;
+        input.maxSeqlenQ = maxSeqlenQ_;
+        input.maxSeqlenK = maxSeqlenK_;
+        input.layoutQ = layoutQ_.c_str();
+        input.layoutK = layoutK_.c_str();
+        input.maskMode = maskMode_;
+        input.cmpRatio = cmpRatio_;
+        const Li20Fix2BuildStatus status = BuildFixedTopology(input, static_cast<uint32_t*>(metadata_->GetData()));
+        if (status != Li20Fix2BuildStatus::OK) {
+            KERNEL_LOG_ERROR("Ascend310P fixed-topology producer failed: %s", Li20Fix2BuildStatusMessage(status));
+            return KERNEL_STATUS_PARAM_INVALID;
+        }
+        return KERNEL_STATUS_OK;
+    }
     if (soc == ValidSocVersion::ASCEND910B) {
         auto* metadata = static_cast<uint32_t*>(metadata_->GetData());
         // A3 普通路径自行分核，只初始化动态布局并尝试生成 Fast 分核。
@@ -83,12 +116,29 @@ bool LightningIndexerV2MetadataCpuKernel::ParamsCheck()
         KERNEL_LOG_ERROR("Output metadata data is nullptr");
         return false;
     }
-    if (aicCoreNum_ == 0 || aivCoreNum_ == 0 ||
-        metadata_->NumElements() < GetLiV2MetadataSize(aicCoreNum_, aivCoreNum_)) {
-        KERNEL_LOG_ERROR("Invalid core count or insufficient metadata capacity");
+    if (aicCoreNum_ == 0 || aivCoreNum_ == 0) {
+        KERNEL_LOG_ERROR("Invalid core count");
+        return false;
+    }
+    const uint64_t requiredMetadataWords = ProcessSocVersion() == ValidSocVersion::ASCEND310P ?
+        static_cast<uint64_t>(Li20Fix2AlignedWords(aicCoreNum_)) :
+        static_cast<uint64_t>(GetLiV2MetadataSize(aicCoreNum_, aivCoreNum_));
+    const int64_t actualMetadataWords = metadata_->NumElements();
+    const bool wrongMetadataCapacity = actualMetadataWords < 0 ||
+        static_cast<uint64_t>(actualMetadataWords) < requiredMetadataWords ||
+        (ProcessSocVersion() == ValidSocVersion::ASCEND310P &&
+         static_cast<uint64_t>(actualMetadataWords) != requiredMetadataWords);
+    if (wrongMetadataCapacity) {
+        KERNEL_LOG_ERROR("Insufficient metadata capacity: got %lld, need %llu",
+                         static_cast<long long>(actualMetadataWords),
+                         static_cast<unsigned long long>(requiredMetadataWords));
         return false;
     }
     const int32_t batchSize = GetQueryBatchSize();
+    if (ProcessSocVersion() == ValidSocVersion::ASCEND310P && batchSize_ != batchSize) {
+        KERNEL_LOG_ERROR("Ascend310P batch_size attribute must match tensor shapes");
+        return false;
+    }
     return CheckCuSeqlensQ(batchSize) && CheckCuSeqlensK(batchSize) && CheckSequsedQ(batchSize) &&
            CheckSequsedK(batchSize) && CheckCmpResidualK(batchSize);
 }
@@ -243,6 +293,11 @@ ValidSocVersion LightningIndexerV2MetadataCpuKernel::ProcessSocVersion()
     const std::string ascend950 = "Ascend950";
     const std::string ascend960 = "Ascend960";
     const std::string ascend350 = "Ascend350";
+    if ((socVersion_.find("Ascend310P") != std::string::npos) ||
+        (socVersion_.find("ascend310p") != std::string::npos) ||
+        (socVersion_.find("DAV_2002") != std::string::npos) || (socVersion_ == "2002")) {
+        return ValidSocVersion::ASCEND310P;
+    }
     if ((socVersion_.find(ascend950) != std::string::npos) || (socVersion_.find(ascend350) != std::string::npos)) {
         return ValidSocVersion::ASCEND950;
     } else if (socVersion_.find(ascend960) != std::string::npos) {

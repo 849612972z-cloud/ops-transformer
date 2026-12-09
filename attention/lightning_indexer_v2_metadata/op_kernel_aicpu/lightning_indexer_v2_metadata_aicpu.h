@@ -57,6 +57,7 @@ enum class ValidSocVersion {
     ASCEND910B = 0,
     ASCEND950,
     ASCEND960,
+    ASCEND310P,
     RESERVED_VERSION = 99999
 };
 

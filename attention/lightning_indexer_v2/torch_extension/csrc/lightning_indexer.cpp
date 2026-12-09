@@ -35,6 +35,8 @@ at::Tensor LightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, int64_
                                     int64_t maxSeqlenQ, int64_t maxSeqlenK, c10::string_view layoutQ,
                                     c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio, int64_t metadataSize)
 {
+    TORCH_CHECK(!cuSeqlensQ.has_value() || cuSeqlensQ.value().numel() >= 2,
+                "lightning_indexer_metadata requires B > 0")
     at::Device outputDevice = at::Device(std::string("npu"));
     if (cuSeqlensQ.has_value()) {
         outputDevice = cuSeqlensQ.value().device();
@@ -138,8 +140,10 @@ std::tuple<at::Tensor, at::Tensor> LightningIndexer(
     const c10::optional<at::Tensor>& outputIdxOffset, const c10::optional<at::Tensor>& metadata, int64_t maxSeqlenQ,
     c10::string_view layoutQ, c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio, int64_t returnValue)
 {
-    TORCH_CHECK(q.numel() > 0, "Tensor q is empty.")
+    TORCH_CHECK(q.numel() > 0, "Tensor q is empty; T=0 is not supported.")
     TORCH_CHECK(k.numel() > 0, "Tensor k is empty.")
+    TORCH_CHECK(!cuSeqlensQ.has_value() || cuSeqlensQ.value().numel() >= 2,
+                "cu_seqlens_q implies B=0; B must be greater than 0.")
 
     std::string queryLayoutStr = std::string(layoutQ);
     std::string keyLayoutStr = std::string(layoutK);
@@ -172,8 +176,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> LightningIndexerCandi
     c10::string_view layoutQ, c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio, int64_t returnValue,
     int64_t candidateTopkBlocks, int64_t candidateBlockSize)
 {
-    TORCH_CHECK(q.numel() > 0, "Tensor q is empty.")
+    TORCH_CHECK(q.numel() > 0, "Tensor q is empty; T=0 is not supported.")
     TORCH_CHECK(k.numel() > 0, "Tensor k is empty.")
+    TORCH_CHECK(!cuSeqlensQ.has_value() || cuSeqlensQ.value().numel() >= 2,
+                "cu_seqlens_q implies B=0; B must be greater than 0.")
     TORCH_CHECK(returnValue == 0 || returnValue == 1, "Return_value only supports 0 or 1, but now is ", returnValue)
     TORCH_CHECK(candidateTopkBlocks == -1 ||
                     (candidateTopkBlocks > 0 && candidateTopkBlocks <= 2048 && candidateTopkBlocks % 64 == 0),

@@ -24,7 +24,7 @@ if (BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG)
   endif()
 
   # aicpu cust kernel
-  file(GLOB AICPU_SRC ${CMAKE_CURRENT_SOURCE_DIR}/*_aicpu*.cpp)
+  file(GLOB AICPU_SRC ${CMAKE_CURRENT_SOURCE_DIR}/*_aicpu*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/*_arch20.cpp)
   message(STATUS "[lightning_indexer_v2_metadata] Found aicpu sources: ${AICPU_SRC}, ascend dir: ${ASCEND_DIR}, ophsot name: ${OPHOST_NAME}")
 
   if(AICPU_SRC AND _AICPU_BUILTIN_PKG_ALLOWED)
@@ -41,6 +41,7 @@ endif()
 if(UT_TEST_ALL OR OP_KERNEL_AICPU_UT)
     AddAicpuOpTestCase(lightning_indexer_v2_metadata)
     if(TARGET lightning_indexer_v2_metadata_cases_obj)
-      target_sources(lightning_indexer_v2_metadata_cases_obj PRIVATE lightning_indexer_v2_metadata_fast_arch22.cpp)
+      target_sources(lightning_indexer_v2_metadata_cases_obj PRIVATE lightning_indexer_v2_metadata_fast_arch22.cpp
+                                                                    lightning_indexer_v2_metadata_arch20.cpp)
     endif()
 endif()

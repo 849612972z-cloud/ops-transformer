@@ -1,0 +1,38 @@
+{
+  "op_type": "LightningIndexerV2",
+  "op_list": [
+    {
+      "bin_filename": "LightningIndexerV2",
+      "inputs": [
+        {"name":"q","index":0,"dtype":"float16","format":"ND","paramType":"required","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"k","index":1,"dtype":"float16","format":"ND","paramType":"required","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"w","index":2,"dtype":"float","format":"ND","paramType":"required","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"cu_seqlens_q","index":3,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"cu_seqlens_k","index":4,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"seqused_q","index":5,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"seqused_k","index":6,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"cmp_residual_k","index":7,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"block_table","index":8,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"output_idx_offset","index":9,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"metadata","index":10,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"}
+      ],
+      "outputs": [
+        {"name":"sparse_indices","index":0,"dtype":"int32","format":"ND","paramType":"required","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"sparse_values","index":1,"dtype":"float","format":"ND","paramType":"required","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"candidate_block_indices","index":2,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"},
+        {"name":"candidate_block_length","index":3,"dtype":"int32","format":"ND","paramType":"optional","shape":[-2],"format_match_mode":"FormatAgnostic"}
+      ],
+      "attrs": [
+        {"name":"topk","dtype":"int32","value":512},
+        {"name":"max_seqlen_q","dtype":"int32","value":-1},
+        {"name":"layout_q","dtype":"string","value":"TND"},
+        {"name":"layout_k","dtype":"string","value":"PA_BBND"},
+        {"name":"mask_mode","dtype":"int32","value":3},
+        {"name":"cmp_ratio","dtype":"int64","value":4},
+        {"name":"return_value","dtype":"int32","value":0},
+        {"name":"candidate_topk_blocks","dtype":"int64","value":-1},
+        {"name":"candidate_block_size","dtype":"int64","value":8}
+      ]
+    }
+  ]
+}
