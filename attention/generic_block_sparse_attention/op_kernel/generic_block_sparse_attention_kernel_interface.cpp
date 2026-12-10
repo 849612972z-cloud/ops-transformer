@@ -14,6 +14,11 @@
  */
 #include "kernel_operator.h"
 #include "generic_block_sparse_attention_tilingkey.h"
+#if (__CCE_AICORE__ == 200)
+// arch20 declares the NpuArch namespace consumed by `using namespace NpuArch`
+// below; the arch22/arch35 header bodies are not compiled on dav-m200.
+#include "arch20/gbsa_arch20_common.h"
+#endif
 #if (__CCE_AICORE__ == 220)
 #include "arch22/generic_block_sparse_attention_kernel_arch22.h"
 #include "arch22/generic_block_sparse_attention_kernel_arch22_union.h"

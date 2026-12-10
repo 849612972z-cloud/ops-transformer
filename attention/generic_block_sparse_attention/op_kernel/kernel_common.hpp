@@ -12,6 +12,7 @@
 #define KERNEL_COMMON_HPP
 
 #include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
 
 namespace GenericBlockSparseAttn {
 
@@ -88,6 +89,13 @@ struct GenericBlockSparseAttentionTilingData {
     float log2Cx;
     float log2CxCeil;
     uint32_t returnSoftmaxLse;
+    // ---- arch20 (Ascend310P) append-only fields -------------------------------
+    // Appended at the end so every pre-existing offset stays identical for the
+    // arch22/arch35 device structs. arch22/arch35 ignore these fields.
+    uint64_t arch20ZeroScratchOffset; // per-core 32 KiB zero-relay scratch (user workspace)
+    uint64_t arch20BarrierOffset;     // 8 cores * 8 int32 soft barrier (user workspace)
+    uint8_t arch20QkTiling[sizeof(AscendC::tiling::TCubeTiling)];
+    uint8_t arch20PvTiling[sizeof(AscendC::tiling::TCubeTiling)];
 };
 
 } // namespace GenericBlockSparseAttn

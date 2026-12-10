@@ -33,6 +33,7 @@ public:
 private:
     bool Prepare(CpuKernelContext& ctx);
     bool CheckInputs();
+    bool HasEmptyQueryCapacity() const;
     bool CheckKvSeqLens() const;
     bool ParseQSeqLens(std::vector<int64_t>& qSeqLens, std::vector<int64_t>& kvSeqLens,
                        std::vector<int64_t>& qStorageBlockStarts) const;

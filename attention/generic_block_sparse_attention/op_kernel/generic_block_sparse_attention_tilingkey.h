@@ -151,6 +151,23 @@ constexpr auto MASK_DIVISOR = 1000U;
 #define GBSA_BF16_BSND_PA_BBND_TILING_LSE_OUT_UNION 9200002171022224ULL
 #define GBSA_BF16_BSND_PA_BNBD_TILING_LSE_OUT_UNION 9200002181022224ULL
 
+#elif (__CCE_AICORE__ == 200)
+
+// Ascend310P (dav-m200 / arch20). The host GenerateTilingKey() selects the 920
+// base for every non-950 SoC, so arch20 reuses the arch22 FP16 decimal key
+// values (Stage 1 recommendation; verified collision-free because the arch22 and
+// arch20 kernels are compiled into different binaries). Only the FP16 mode A
+// keys are reachable today; the union key is carried for the Milestone B
+// structure and is rejected by the 310P host tiling.
+#define GBSA_BASE_TILING GBSA_OP_ARCH22_BASE
+
+// FP16, TND, PA_BBND + cache, FP32 softmax, maskType=1 (causal), no residual.
+#define GBSA_FP16_TND_PA_BBND_TILING 9200000071001002ULL
+// FP16, TND, PA_BBND + cache, maskType=1 + residual block mode 1.
+#define GBSA_FP16_TND_PA_BBND_TILING_RESIDUAL 9200001071001002ULL
+// FP16 Union (maskType=3) structure placeholder (host rejects on 310P today).
+#define GBSA_FP16_TND_PA_BBND_TILING_UNION 9200002071000002ULL
+
 #elif (__CCE_AICORE__ == 310)
 #define GBSA_BASE_TILING GBSA_OP_ARCH35_BASE
 

@@ -10,6 +10,7 @@
 
 #include "aclnn_generic_block_sparse_attention.h"
 
+#include "acl/acl_rt.h"
 #include "generic_block_sparse_attention.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/contiguous.h"
@@ -274,6 +275,78 @@ static aclnnStatus ValidateAdditionalParams(int64_t softmaxPrecision, int64_t qu
     return ACLNN_SUCCESS;
 }
 
+// Ascend310P (dav-m200 / arch20) product envelope: FP16 per-query mode A over
+// TND query + PA_BBND paged KV, page size 64/128, D=256, no quantization and no
+// LSE output. Everything else fails loud here; there is no native fallback.
+static aclnnStatus ValidateArch20Contract(const aclTensor* query, const aclTensor* key, const aclTensor* value,
+                                          const aclTensor* metadataOptional, const aclTensor* attenMaskOptional,
+                                          const aclTensor* cuSeqLengthsQOptional, const aclTensor* sequsedKvOptional,
+                                          const aclTensor* blockTableOptional, const aclIntArray* blockShape,
+                                          char* layoutQ, char* layoutKv, int64_t maskType, int64_t quantType,
+                                          int64_t softmaxPrecision, int64_t returnSoftmaxlse,
+                                          const aclTensor* attentionOut)
+{
+    // The arch20 task capacity (metadata index range and tiling workspace) is 1024
+    // query tokens; reject larger TND token counts here with a clear host message.
+    if (query->GetViewShape().GetDimNum() != 0 && query->GetViewShape().GetDim(0) > 1024) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Ascend310P GBSA requires T <= 1024 query tokens, got %ld.",
+                static_cast<long>(query->GetViewShape().GetDim(0)));
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (query->GetDataType() != DataType::DT_FLOAT16 || key->GetDataType() != DataType::DT_FLOAT16 ||
+        value->GetDataType() != DataType::DT_FLOAT16 || attentionOut->GetDataType() != DataType::DT_FLOAT16) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Ascend310P GBSA supports FP16 query/key/value/attention_out only.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (quantType != 0 || softmaxPrecision != 0 || returnSoftmaxlse != 0) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "Ascend310P GBSA requires quantType=0, softmaxPrecision=0 and return_softmax_lse=0.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (std::string(layoutQ) != "TND" || std::string(layoutKv) != "PA_BBND" || blockTableOptional == nullptr) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Ascend310P GBSA requires TND query and PA_BBND paged KV with blockTable.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (maskType != 1 && maskType != 3) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "Ascend310P GBSA supports mask_type=1 (causal, mode A) and mask_type=3 (union, mode B); "
+                "mask_type=0 is not part of the 310P product contract, got %ld.",
+                static_cast<long>(maskType));
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (maskType == 3) {
+        // Mode B exactMask bitmap: atten_mask is mandatory, residual is off and
+        // there is no Flash-Decoding.
+        if (attenMaskOptional == nullptr) {
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Ascend310P GBSA union mode requires atten_mask (exactMask bitmap).");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    } else if (attenMaskOptional != nullptr) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Ascend310P GBSA per-query mode does not consume atten_mask.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (metadataOptional == nullptr || cuSeqLengthsQOptional == nullptr || sequsedKvOptional == nullptr) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "Ascend310P GBSA requires metadata, cuSeqLengthsQ (TND) and sequsedKv (paged).");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    if (blockShape == nullptr || blockShape->Size() != 2U ||
+        (maskType == 3 ? (blockShape->GetData()[0] != 8 || blockShape->GetData()[1] != 4) :
+                         (blockShape->GetData()[0] != 1 || blockShape->GetData()[1] != 4))) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "Ascend310P GBSA requires block_shape [1,4] (mode A) or [8,4] (union).");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    // PA_BBND: [blockNum, pageTokens, Nkv, D].
+    const auto& kShape = key->GetViewShape();
+    if (kShape.GetDimNum() != 4U || kShape.GetDim(3) != 256 || kShape.GetDim(2) < 1 || kShape.GetDim(2) > 2 ||
+        (kShape.GetDim(1) != 64 && kShape.GetDim(1) != 128)) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "Ascend310P GBSA paged KV must be [blockNum, 64|128, Nkv<=2, 256].");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
+    return ACLNN_SUCCESS;
+}
+
 // Validate public A4C4 tensor descriptors before graph construction. In particular,
 // preserve dtype errors forwarded by Torch instead of deferring them to tiling.
 static aclnnStatus ValidateA4C4Params(const aclTensor* qScale, const aclTensor* kScale, const aclTensor* vScale,
@@ -465,6 +538,14 @@ __attribute__((visibility("default"))) aclnnStatus aclnnGenericBlockSparseAttent
     if (ret != ACLNN_SUCCESS) {
         return ret;
     }
+    if (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2002) {
+        ret = ValidateArch20Contract(query, key, value, metadataOptional, attenMaskOptional, cuSeqLengthsQOptional,
+                                     sequsedKvOptional, blockTableOptional, blockShape, layoutQ, layoutKv, maskType,
+                                     quantType, softmaxPrecision, returnSoftmaxlse, attentionOut);
+        if (ret != ACLNN_SUCCESS) {
+            return ret;
+        }
+    }
 
     const bool unionFp8 = maskType == 3 && quantType == 5 && query->GetDataType() == DataType::DT_FLOAT8_E4M3FN;
     const bool validDstTypeMax =
@@ -632,8 +713,13 @@ __attribute__((visibility("default"))) aclnnStatus aclnnGenericBlockSparseAttent
         return ACLNN_ERR_INNER_NULLPTR;
     }
 
-    auto viewCopyResult = l0op::ViewCopy(outputs[0], attentionOut, executorImpl);
-    CHECK_RET(viewCopyResult != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    // The l0op writes the caller-provided attention_out in place (see
+    // op_host/op_api/generic_block_sparse_attention.cpp); only an allocated
+    // fallback output needs the ViewCopy back into attentionOut.
+    if (outputs[0] != attentionOut) {
+        auto viewCopyResult = l0op::ViewCopy(outputs[0], attentionOut, executorImpl);
+        CHECK_RET(viewCopyResult != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    }
     if (returnSoftmaxlse == LSE_OUT) {
         CHECK_RET(outputs[1] != nullptr, ACLNN_ERR_INNER_NULLPTR);
         auto viewCopyLseResult = l0op::ViewCopy(outputs[1], softmaxLseOptional, executorImpl);
@@ -651,6 +737,22 @@ __attribute__((visibility("default"))) aclnnStatus aclnnGenericBlockSparseAttent
                                                                                     aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnGenericBlockSparseAttention);
+    // Ascend310P (dav-m200 / arch20) only: the arch20 kernel synchronizes its fuse
+    // cores through the SoftSyncAll GM+UB barrier, whose GM counter must start at
+    // zero. The workspace comes from the device caching allocator and is recycled
+    // across launches, so clear it on the launch stream before the executor enqueues
+    // the kernel. Every arch20 workspace region (P relay, zero scratch, barrier, FD
+    // partials) is written before it is read, so clearing the whole workspace is
+    // safe and guarantees the barrier contract.
+    if (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2002 && workspace != nullptr &&
+        workspaceSize != 0U) {
+        const aclError clearRet = aclrtMemsetAsync(workspace, workspaceSize, 0, workspaceSize, stream);
+        if (clearRet != ACL_SUCCESS) {
+            OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "GenericBlockSparseAttention workspace clear failed: ret=%d.",
+                    static_cast<int32_t>(clearRet));
+            return ACLNN_ERR_INNER;
+        }
+    }
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }
 

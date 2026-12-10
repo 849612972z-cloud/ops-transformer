@@ -67,6 +67,8 @@ constexpr int64_t ACTIVE_BASE_TASK_NUM = 8;
 constexpr int64_t ACTIVE_AIC_CORE_NUM = 28;
 constexpr int64_t ACTIVE_VALID_BLOCK_NUM = 16;
 constexpr int64_t PARTIAL_AIC_CORE_NUM = 7;
+// Ascend310P fuse-core launch dimension: CalcTschBlockDim(aiv=7, aic=8, aiv=7).
+constexpr int64_t ARCH20_LAUNCH_BLOCK_DIM = 7;
 constexpr int64_t PARTIAL_VALID_BLOCK_NUM = 3;
 constexpr int64_t PARTIAL_ACTIVE_CORE_NUM = 3;
 constexpr int64_t PARTIAL_COMBINE_TASK_NUM = 2;
@@ -1030,4 +1032,69 @@ TEST_F(GenericBlockSparseAttentionMetadataSchedulerTest, Mxfp8Q64FdUsesKv256Work
             }
         }
     }
+}
+
+// GBSA Stage-4 fix: the Ascend310P consumer launches
+// CalcTschBlockDim(GetCoreNumAiv()=7, GetCoreNumAic()=8, aiv=7) = 7 fuse blocks,
+// so the AICPU producer must schedule at most 7 active FD cores. The metadata host
+// now passes that launch dimension as aic_core_num (previously 8), which made
+// GsaFd::ValidateMetadata reject every FD schedule (fdActiveCoreNum > GetBlockNum()).
+TEST_F(GenericBlockSparseAttentionMetadataSchedulerTest, Arch20LaunchDimPreparesSevenCoreFd)
+{
+    // T=1, Nkv=1, topK=512, blockShape [1,4]: the whole sparse list is FD-split.
+    ScheduleInput input;
+    input.batchSize = 1;
+    input.numQHeads = 8;
+    input.numKvHeads = 1;
+    input.maxQSeqLen = 1;
+    input.headDim = 256;
+    input.blockShapeX = 1;
+    input.blockShapeY = 4;
+    input.blockIndexStride = 512;
+    input.qBlockStorageNum = 1;
+    input.isPackedGQA = PACKED_GQA;
+    input.aicCoreNum = ARCH20_LAUNCH_BLOCK_DIM;
+    input.qSeqLens = {1};
+    input.validBlockNums = {512};
+
+    ScheduleResult result;
+    ASSERT_EQ(BuildSchedule(input, result), BSAScheduleStatus::BSA_SUCCESS);
+    ASSERT_EQ(result.saTotalTaskNum, 1);
+    ASSERT_EQ(result.fdActiveCoreNum, ARCH20_LAUNCH_BLOCK_DIM);
+    ASSERT_NE(static_cast<uint32_t>(result.fdScheduleFlags) & FD_SCHEDULE_ENABLED, 0U);
+    ASSERT_NE(static_cast<uint32_t>(result.fdScheduleFlags) & FD_ACTUAL_BLOCK_PREFIX, 0U);
+    ASSERT_EQ(result.decodePerCoreTaskNum, CeilDiv(512, ARCH20_LAUNCH_BLOCK_DIM));
+    ASSERT_EQ(result.combineTaskNum, 1);
+    ASSERT_EQ(result.combineSchedules[0].baseTask, 0);
+    ASSERT_EQ(result.combineSchedules[0].firstCore, 0);
+    ASSERT_EQ(result.combineSchedules[0].partialStart, 0);
+    ASSERT_EQ(result.combineSchedules[0].partialCount, ARCH20_LAUNCH_BLOCK_DIM);
+    ASSERT_EQ(result.fdPartialTaskNum, ARCH20_LAUNCH_BLOCK_DIM);
+    ASSERT_TRUE(result.fdPartialTaskNum <= GetHostFdPartialCapacity(
+        static_cast<uint32_t>(ARCH20_LAUNCH_BLOCK_DIM)));
+    // The 7 decode ranges tile [0, 512) contiguously and exactly once.
+    int64_t expectedStart = 0;
+    for (int64_t core = 0; core < result.fdActiveCoreNum; ++core) {
+        const auto& range = result.decodeSchedules[static_cast<size_t>(core)];
+        ASSERT_EQ(range.baseTaskStart, 0);
+        ASSERT_EQ(range.baseTaskEnd, 1);
+        ASSERT_EQ(range.firstBlockStart, expectedStart);
+        expectedStart = range.lastBlockEnd;
+    }
+    ASSERT_EQ(expectedStart, 512);
+
+    // Union has no Flash-Decoding even when the list is long (mode B contract).
+    ScheduleInput unionInput = input;
+    unionInput.maskType = 3;
+    unionInput.blockShapeX = 8;
+    unionInput.blockIndexStride = 4104; // U = 4104 union capacity
+    unionInput.qBlockStorageNum = 1;
+    unionInput.qSeqLens = {1}; // Union qSeqLens arrive as group counts
+    unionInput.validBlockNums = {4104};
+    ScheduleResult unionResult;
+    ASSERT_EQ(BuildSchedule(unionInput, unionResult), BSAScheduleStatus::BSA_SUCCESS);
+    ASSERT_EQ(unionResult.fdActiveCoreNum, 0);
+    ASSERT_EQ(static_cast<uint32_t>(unionResult.fdScheduleFlags) & FD_SCHEDULE_ENABLED, 0U);
+    ASSERT_EQ(unionResult.combineTaskNum, 0);
+    ASSERT_EQ(unionResult.fdPartialTaskNum, 0);
 }

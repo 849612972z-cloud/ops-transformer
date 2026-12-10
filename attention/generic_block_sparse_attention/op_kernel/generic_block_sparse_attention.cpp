@@ -14,6 +14,9 @@
 #include "generic_block_sparse_attention_kernel_interface.cpp"
 #if (__CCE_AICORE__ == 220)
 #include "arch22/generic_block_sparse_attention_kernel_arch22_full_quant.h"
+#elif (__CCE_AICORE__ == 200)
+#include "arch20/generic_block_sparse_attention_kernel_arch20.h"
+#include "arch20/generic_block_sparse_attention_kernel_arch20_union.h"
 #endif
 
 extern "C" __global__ __aicore__ void generic_block_sparse_attention(
@@ -26,7 +29,12 @@ extern "C" __global__ __aicore__ void generic_block_sparse_attention(
 {
     if (TILING_KEY_VAR >= GBSA_BASE_TILING) {
         __gm__ uint8_t* user = AscendC::GetUserWorkspace(workspace);
+        // KERNEL_TYPE_MIX_AIC_1_2 is arch35-only binary metadata: on dav-m200 the
+        // V220 runtime rejects it with ACL_ERROR_RT_PARAM_INVALID at binary
+        // registration time. arch20 keeps the default task type.
+#if (__CCE_AICORE__ != 200)
         KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
 
 #include "generic_block_sparse_attention_tilingkey_register.h"
 
@@ -134,7 +142,27 @@ extern "C" __global__ __aicore__ void generic_block_sparse_attention(
         return;
 #endif
 
-#if (__CCE_AICORE__ == 310) && \
+// Ascend310P (dav-m200): FP16 mode A only. The host tiling rejects every other
+// dtype/attr combination, so only the two FP16 TND/PA_BBND keys are dispatched.
+// Union (maskType=3) is fail-loud stubbed until Milestone B.
+#if (__CCE_AICORE__ == 200)
+#if TILING_KEY_VAR == GBSA_FP16_TND_PA_BBND_TILING || TILING_KEY_VAR == GBSA_FP16_TND_PA_BBND_TILING_RESIDUAL
+        GbsaKernelArch20::GbsaKernelParamsArch20 params{
+            query,    key,        value,     sparseBlockIdx, sparseBlockCount, metaData, cuSeqLengths,
+            cuSeqLengthsKv, sequsedQ, sequsedKv, blockTable, attentionOut, softmaxLse, user,
+            tiling,   attenMask};
+        GbsaKernelArch20::GbsaKernelArch20 kernel;
+        kernel(params);
+#elif TILING_KEY_VAR == GBSA_FP16_TND_PA_BBND_TILING_UNION
+        GbsaKernelArch20::GbsaKernelParamsArch20 params{
+            query,    key,        value,     sparseBlockIdx, sparseBlockCount, metaData, cuSeqLengths,
+            cuSeqLengthsKv, sequsedQ, sequsedKv, blockTable, attentionOut, softmaxLse, user,
+            tiling,   attenMask};
+        GbsaKernelArch20::GbsaUnionKernelArch20 unionKernel;
+        unionKernel(params);
+#endif
+
+#elif (__CCE_AICORE__ == 310) && \
     (TILING_KEY_VAR == GBSA_A8C4_FP16_TND_TND_MASK0_LSE0 || TILING_KEY_VAR == GBSA_A8C4_FP16_TND_TND_MASK0_LSE1 || \
      TILING_KEY_VAR == GBSA_A8C4_FP16_TND_TND_MASK1_LSE0 || TILING_KEY_VAR == GBSA_A8C4_FP16_TND_TND_MASK1_LSE1 || \
      TILING_KEY_VAR == GBSA_A8C4_BF16_TND_TND_MASK0_LSE0 || TILING_KEY_VAR == GBSA_A8C4_BF16_TND_TND_MASK0_LSE1 || \

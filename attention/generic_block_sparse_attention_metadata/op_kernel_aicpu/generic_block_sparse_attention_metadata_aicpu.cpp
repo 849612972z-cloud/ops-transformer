@@ -39,8 +39,50 @@ bool HasTensorData(const Tensor* tensor)
 
 } // namespace
 
+bool GenericBlockSparseAttentionMetadataAicpu::HasEmptyQueryCapacity() const
+{
+    const Tensor* cu = cuSeqLengths_;
+    if (cu == nullptr || !HasTensorShape(cu) || cu->GetTensorShape() == nullptr) {
+        return false;
+    }
+    const auto dims = cu->GetTensorShape()->GetDims();
+    if (dims < 1) {
+        return false;
+    }
+    const int64_t numEntries = cu->GetTensorShape()->GetDimSize(0);
+    if (numEntries < 1 || cu->GetData() == nullptr) {
+        return false;
+    }
+    const auto* cuData = static_cast<const int64_t*>(cu->GetData());
+    return cuData[numEntries - 1] <= 0; // TND: last cumulative entry is the total Q
+}
+
 uint32_t GenericBlockSparseAttentionMetadataAicpu::Compute(CpuKernelContext& ctx)
 {
+    // Defined empty-schedule short-circuit (T=0 / G=0). This runs before the strict
+    // shape checks: the zero-length query has no scheduling work, the caller's buffer
+    // must have defined content (all-zero magic makes the consumer fail closed), and
+    // the strict checks would otherwise reject the call with an AICPU task error.
+    {
+        const Tensor* cuEarly = ctx.Input(static_cast<uint32_t>(ParamId::CU_SEQ_LENGTHS));
+        Tensor* outEarly = ctx.Output(static_cast<uint32_t>(ParamId::METADATA));
+        if (cuEarly != nullptr && outEarly != nullptr && HasTensorShape(cuEarly) && HasTensorData(cuEarly) &&
+            cuEarly->GetTensorShape() != nullptr && cuEarly->GetTensorShape()->GetDims() >= 1 &&
+            cuEarly->GetTensorShape()->GetDimSize(0) >= 1) {
+            const auto* cuEarlyData = static_cast<const int64_t*>(cuEarly->GetData());
+            const int64_t numEntries = cuEarly->GetTensorShape()->GetDimSize(0);
+            if (cuEarlyData != nullptr && cuEarlyData[numEntries - 1] <= 0) {
+                auto* words = static_cast<int32_t*>(outEarly->GetData());
+                if (words != nullptr) {
+                    for (uint32_t i = 0U;
+                         i < optiling::generic_block_sparse_attention_metadata::METADATA_TOTAL_SIZE; ++i) {
+                        words[i] = 0;
+                    }
+                }
+                return KERNEL_STATUS_OK;
+            }
+        }
+    }
     if (!Prepare(ctx)) {
         return KERNEL_STATUS_PARAM_INVALID;
     }

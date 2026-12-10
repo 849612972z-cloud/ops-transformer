@@ -15,7 +15,7 @@
 - <term>Atlas 200I/500 A2推理产品</term>：不支持
 <!-- end id4 -->
 <!-- npu="310p" id5 -->
-- <term>Atlas推理系列产品</term>：不支持
+- <term>Atlas推理系列产品</term>：支持
 <!-- end id5 -->
 <!-- npu="910" id6 -->
 - <term>Atlas训练系列产品</term>：不支持
@@ -515,6 +515,13 @@ A8C8 的 `residualBlockMode=1` 要求显式 count 只统计可见完整块；Met
 <!-- npu="950,A3,910b" id13 -->
 - `softmaxPrecision`：<term>Ascend 950PR&950DT系列产品</term>非Union场景（maskType=0/1）下，非量化FLOAT16/BFLOAT16支持0或1，quantType=5的FP8量化场景支持0或1，`A8C8`仅支持0（FP32 S/Softmax），显式传入1会报错；Union场景（maskType=3）下，非量化与FP8量化均仅支持0；<term>Atlas A2系列产品</term>和<term>Atlas A3系列产品</term>非Union场景下FLOAT16支持0或1，BFLOAT16仅支持0，Union场景（maskType=3）下仅支持0。
 <!-- end id13 -->
+<!-- npu="310p" id18 -->
+- <term>Atlas推理系列产品</term>（Ascend310P，8核）仅支持FP16主算子的非量化Metadata：`quantType=0`；`quantType=7`（INT8）在310P上直接返回`ACLNN_ERR_PARAM_INVALID`。
+- 模式A（逐query）：`blockShape=[1,4]`、`maskType=1`、`residualBlockMode=1`；每个有效query token视为一个虚拟请求（`B_eff=T`），`cuSeqLengthsQOptional`按`arange(T+1)`给出。
+- 模式B（Union Prefill）：`blockShape=[8,4]`、`maskType=3`、`residualBlockMode=0`；实际组数`G=ΣceilDiv(qEffectiveLen_i, 8)`，要求`0 < G <= sparseBlockIdx`第二维（容量）。
+- 规模约束：`B≤32`、`T≤1024`、`G≤128`、`numKvHeads∈{1,2}`，分页KV的页大小`B_kv∈{64,128}`；消费者核数为8（`aic_core_num=8`），`fdActiveCoreNum`及decode/combine有效槽位不超过8。
+- 输出仍为v8 `INT32[1024]`（magic `0x5341534D`、version 8、used size 272 words）；310P只使用前8个decode/combine槽位，保留区272..1023保持全0。
+<!-- end id18 -->
 
 ### 基准说明
 

@@ -756,4 +756,20 @@ TILING_KEY_IS(GBSA_FP8_TND_TND_FP32SM_TILING_LSE_OUT_UNION);
 TILING_KEY_IS(GBSA_FP8_TND_TND_FP32SM_TILING_UNION);
 #endif
 
+// Ascend310P (dav-m200 / arch20) FP16 mode A keys.
+//
+// These TILING_KEY_IS statements are load-bearing on dav-m200: the TBE
+// pre-inference pass scans the preprocessed source for `g_tilingKey == (<key>)`
+// to decide which per-key binaries to emit. Without this registration the op
+// would be compiled once with a runtime tiling key, every `#if TILING_KEY_VAR`
+// dispatch branch would be preprocessed away and the kernel body would be empty.
+#if (__CCE_AICORE__ == 200)
+#if (!defined(ORIG_DTYPE_QUERY) || ORIG_DTYPE_QUERY == -1 || ORIG_DTYPE_QUERY == DT_FLOAT16) && \
+    (!defined(ORIG_DTYPE_ATTENTION_OUT) || ORIG_DTYPE_ATTENTION_OUT == -1 || ORIG_DTYPE_ATTENTION_OUT == DT_FLOAT16)
+TILING_KEY_IS(GBSA_FP16_TND_PA_BBND_TILING);
+TILING_KEY_IS(GBSA_FP16_TND_PA_BBND_TILING_RESIDUAL);
+TILING_KEY_IS(GBSA_FP16_TND_PA_BBND_TILING_UNION);
+#endif
+#endif
+
 #endif // GENERIC_BLOCK_SPARSE_ATTENTION_TILINGKEY_REGISTER_H

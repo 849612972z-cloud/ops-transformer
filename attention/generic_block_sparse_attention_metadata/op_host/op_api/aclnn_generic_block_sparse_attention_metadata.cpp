@@ -71,6 +71,9 @@ constexpr int64_t GBSA_SOFTMAX_PRECISION_MIXED = 1;
 constexpr int64_t GBSA_CURRENT_MASK_TYPE = 1;
 constexpr int64_t GBSA_CURRENT_WINDOW_SIZE = -1;
 constexpr int64_t GBSA_DEFAULT_MAX_SEQ_LEN = -1;
+// Atlas inference products (Ascend310P, DAV_2002) expose an 8-core fused AIC/AIV grid;
+// GetCoreNumAic() = GetCoreNumAiv() = 8 and the launch blockDim is 8.
+constexpr uint32_t GBSA_ARCH20_MAX_AIC_CORE_NUM = 8U;
 
 bool GbsaTensorValid(const aclTensor* tensor)
 {
@@ -418,8 +421,15 @@ aclnnStatus CheckGbsaSeqLengthInputs(const aclTensor* cuSeqLengthsOptional, cons
     return CheckGbsaOptionalSeqLength(seqUsedKvOptional, batch, ACL_INT32, batch, "INT32", "seqUsedKv");
 }
 
-aclnnStatus CheckGbsaQuantType(int64_t quantType, bool isArch35)
+aclnnStatus CheckGbsaQuantType(int64_t quantType, bool isArch35, bool isArch20)
 {
+    // 310P runs the FP16 main op only; keep the producer from emitting INT8 metadata there.
+    if (isArch20 && quantType == GBSA_QUANT_TYPE_INT8) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "quantType=7 (INT8) is not supported on Atlas inference products (310P); only quantType=0 is "
+                "supported.");
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if ((isArch35 && quantType != GBSA_QUANT_TYPE_NONE && quantType != GBSA_QUANT_TYPE_FLOAT8 &&
          quantType != GBSA_QUANT_TYPE_MXFP8 && quantType != GBSA_QUANT_TYPE_A8C4 &&
          quantType != GBSA_QUANT_TYPE_A4C4) ||
@@ -459,9 +469,10 @@ aclnnStatus CheckGbsaSoftmaxPrecision(int64_t softmaxPrecision, int64_t quantTyp
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus CheckGbsaPlatformAttrs(int64_t quantType, int64_t softmaxPrecision, int64_t maskType, bool isArch35)
+aclnnStatus CheckGbsaPlatformAttrs(int64_t quantType, int64_t softmaxPrecision, int64_t maskType, bool isArch35,
+                                   bool isArch20)
 {
-    aclnnStatus status = CheckGbsaQuantType(quantType, isArch35);
+    aclnnStatus status = CheckGbsaQuantType(quantType, isArch35, isArch20);
     if (status != ACLNN_SUCCESS) {
         return status;
     }
@@ -528,7 +539,7 @@ aclnnStatus CheckGbsaMetadataParams(const aclTensor* sparseBlockIdx, const aclTe
                                     int64_t headDim, int64_t blockShapeX, int64_t blockShapeY, const char* qInputLayout,
                                     const char* kvInputLayout, int64_t layoutSparsePattern, int64_t maskType,
                                     int64_t quantType, int64_t softmaxPrecision, int64_t windowSizeLeft,
-                                    int64_t windowSizeRight, int64_t residualBlockMode, bool isArch35,
+                                    int64_t windowSizeRight, int64_t residualBlockMode, bool isArch35, bool isArch20,
                                     const aclTensor* metadata)
 {
     aclnnStatus status = CheckGbsaRequiredInputs(sparseBlockIdx, sparseBlockCount, metadata);
@@ -655,7 +666,7 @@ aclnnStatus CheckGbsaMetadataParams(const aclTensor* sparseBlockIdx, const aclTe
     if (status != ACLNN_SUCCESS) {
         return status;
     }
-    status = CheckGbsaPlatformAttrs(quantType, softmaxPrecision, maskType, isArch35);
+    status = CheckGbsaPlatformAttrs(quantType, softmaxPrecision, maskType, isArch35, isArch20);
     if (status != ACLNN_SUCCESS) {
         return status;
     }
@@ -707,6 +718,13 @@ aclnnStatus aclnnGenericBlockSparseAttentionMetadataGetWorkspaceSize(
     auto uniqueExecutor = CREATE_EXECUTOR();
     CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
     const op::PlatformInfo& platformInfo = op::GetCurrentPlatformInfo();
+    const bool isArch20 = platformInfo.GetCurNpuArch() == NpuArch::DAV_2002;
+    // The AICPU producer must describe the same fuse grid the consumer launches.
+    // Measured on this machine (LI-v2 lane-0 runtime probe, dav-2002/CANN 9.1.0):
+    // PlatformAscendC::GetCoreNumAic() = GetCoreNumAiv() = 8 and
+    // CalcTschBlockDim(8, 8, 8) = 8, i.e. launch blockDim = GetBlockNum() = 8.
+    // torch.npu device properties / the ini vector_core_cnt report 7; that is NOT
+    // the AscendC launch dimension and must not be used here.
     const uint32_t aicCoreNum = platformInfo.GetCubeCoreNum();
     if (quantType == GBSA_QUANT_TYPE_MXFP8 && numKvHeads > 0 &&
         numQHeads / numKvHeads > GbsaKernelArch35::Mxfp8Descriptor::MAX_GROUP_SIZE) {
@@ -714,11 +732,19 @@ aclnnStatus aclnnGenericBlockSparseAttentionMetadataGetWorkspaceSize(
         return ACLNN_ERR_PARAM_INVALID;
     }
     const bool isArch35 = platformInfo.GetCurNpuArch() == NpuArch::DAV_3510;
+    // The 310P consumer kernel runs one block per fused core and rejects
+    // fdActiveCoreNum > GetBlockNum(); fail loud instead of emitting an unusable schedule.
+    if (isArch20 && (aicCoreNum == 0U || aicCoreNum > GBSA_ARCH20_MAX_AIC_CORE_NUM)) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "Atlas inference products (310P) require consumer core count in [1, %u], but platform reports %u.",
+                GBSA_ARCH20_MAX_AIC_CORE_NUM, aicCoreNum);
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     status = CheckGbsaMetadataParams(sparseBlockIdx, sparseBlockCount, cuSeqLengthsQOptional, cuSeqLengthsKvOptional,
                                      sequsedQOptional, sequsedKvOptional, maxQSeqLen, maxKvSeqLen, numQHeads,
                                      numKvHeads, headDim, blockShapeX, blockShapeY, layoutQ, layoutKv,
                                      layoutSparsePattern, maskType, quantType, softmaxPrecision, winLeft, winRight,
-                                     residualBlockMode, isArch35, metadataOptional);
+                                     residualBlockMode, isArch35, isArch20, metadataOptional);
     CHECK_RET(status == ACLNN_SUCCESS, status);
 
     // Map the layout pattern to the AICPU-side packed-GQA flag (1: packed by KV head, 0: unpacked).

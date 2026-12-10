@@ -42,7 +42,15 @@ const std::array<const aclTensor*, 2> GenericBlockSparseAttention(
          query->GetDataType() == DataType::DT_FLOAT4_E2M1) ?
             attentionOut->GetDataType() :
             query->GetDataType();
-    auto attentionOutTensor = executor->AllocTensor(outDtype, Format::FORMAT_ND, Format::FORMAT_ND);
+    // Write the kernel result straight into the caller-provided attention_out tensor.
+    // The aclnn entry requires a non-null attention_out (ValidateAdditionalParams), so
+    // the allocated-output + l0op::ViewCopy back-copy pattern is unnecessary; on the
+    // Ascend310P (dav-m200) opapi stack that ViewCopy does not materialize a copy op
+    // and the caller's tensor would stay untouched. The allocation fallback is kept
+    // only for a null tensor.
+    const aclTensor* attentionOutTensor = (attentionOut != nullptr) ?
+                                              attentionOut :
+                                              executor->AllocTensor(outDtype, Format::FORMAT_ND, Format::FORMAT_ND);
     auto softmaxLseTensor = executor->AllocTensor(DataType::DT_FLOAT, Format::FORMAT_ND, Format::FORMAT_ND);
 
     auto ret = INFER_SHAPE(

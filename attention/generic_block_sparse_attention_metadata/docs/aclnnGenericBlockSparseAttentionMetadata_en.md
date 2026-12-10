@@ -17,7 +17,7 @@
 - <term>Atlas 200I/500 A2 inference products</term>: Not supported
 <!-- end id4 -->
 <!-- npu="310p" id5 -->
-- <term>Atlas inference products</term>: Not supported
+- <term>Atlas inference products</term>: Supported
 <!-- end id5 -->
 <!-- npu="910" id6 -->
 - <term>Atlas training products</term>: Not supported
@@ -526,6 +526,13 @@ aclnnStatus aclnnGenericBlockSparseAttentionMetadata(
 - When layoutKv is PA_BBND/PA_BNBD, `sequsedKvOptional` must be passed in and `cuSeqLengthsKvOptional` must not be passed in. When layoutKv is TND, `sequsedKvOptional` can be used together with `cuSeqLengthsKvOptional`, and the dual-length semantics are the same as those on the Q side.
 - `numQHeads >= numKvHeads` and `numQHeads % numKvHeads == 0` must be satisfied, and `groupSize = numQHeads / numKvHeads` must not exceed 128.
 - The output `metadataOptional` is fixed to INT32 with a shape of `(1024,)`, and must not be parsed, modified, or reused across different inputs and attributes.
+<!-- npu="310p" id18 -->
+- <term>Atlas inference products</term> (Ascend310P, 8 cores) support metadata for the FP16 main operator only: `quantType=0`. `quantType=7` (INT8) returns `ACLNN_ERR_PARAM_INVALID` on 310P.
+- Mode A (per-query): `blockShape=[1,4]`, `maskType=1`, `residualBlockMode=1`. Each effective query token is treated as one virtual request (`B_eff=T`), and `cuSeqLengthsQOptional` is `arange(T+1)`.
+- Mode B (Union Prefill): `blockShape=[8,4]`, `maskType=3`, `residualBlockMode=0`. The actual group count is `G=sum(ceilDiv(qEffectiveLen_i, 8))`, and `0 < G <= dim1` of `sparseBlockIdx` (capacity) is required.
+- Scale limits: `B<=32`, `T<=1024`, `G<=128`, `numKvHeads` in {1,2}, and a paged-KV page size `B_kv` in {64,128}. The consumer core count is 8 (`aic_core_num=8`); `fdActiveCoreNum` and the valid decode/combine slots must not exceed 8.
+- The output remains the v8 `INT32[1024]` layout (magic `0x5341534D`, version 8, used size 272 words). 310P uses only the first 8 decode/combine slots, and reserved words 272..1023 stay zero.
+<!-- end id18 -->
 
 ## Example
 

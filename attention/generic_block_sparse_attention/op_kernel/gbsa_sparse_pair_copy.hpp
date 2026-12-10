@@ -72,13 +72,18 @@ struct KvCopyGeometry {
     }
 };
 
-__aicore__ inline bool MakeKvCopyGeometry(uint32_t blockY, uint32_t tokenStride, KvCopyGeometry& geometry)
+// pageTokensLog2 = log2(pageTokens). The arch22/arch35 callers keep the default
+// 128-token physical page (7). Ascend310P additionally supports 64-token pages (6).
+// pageBlockShift = log2(pageTokens) - log2(blockY): the number of sparse blocks per page.
+__aicore__ inline bool MakeKvCopyGeometry(uint32_t blockY, uint32_t tokenStride, KvCopyGeometry& geometry,
+                                          uint32_t pageTokensLog2 = 7U)
 {
-    if (blockY == 0U || blockY > 128U || (blockY & (blockY - 1U)) != 0U) {
+    if (blockY == 0U || blockY > 128U || (blockY & (blockY - 1U)) != 0U || pageTokensLog2 < Log2PowerOfTwo(blockY) ||
+        pageTokensLog2 > 20U) {
         return false;
     }
     const uint32_t yShift = Log2PowerOfTwo(blockY);
-    geometry.pageBlockShift = 7U - yShift;
+    geometry.pageBlockShift = pageTokensLog2 - yShift;
     geometry.pageBlockMask = (1U << geometry.pageBlockShift) - 1U;
     geometry.blockStride = static_cast<uint64_t>(blockY) * tokenStride;
     geometry.shiftBlockStride = tokenStride != 0U && (tokenStride & (tokenStride - 1U)) == 0U;
@@ -197,10 +202,12 @@ __aicore__ inline void Load(AscendC::LocalTensor<Element> dst, AscendC::GlobalTe
                             uint32_t firstSlot, uint32_t blocks, uint32_t dstBegin, uint32_t embed,
                             uint32_t tokenStride, uint64_t pageStride, uint64_t peerPageStride, uint32_t blockY,
                             uint32_t kvYBlockNum, uint32_t kvSeqlen, KvCopyInfo* plan = nullptr,
-                            uint32_t recordBase = 0U)
+                            uint32_t recordBase = 0U, uint32_t pageTokensLog2 = 7U)
 {
-    // The paged callers use 128-token pages and pass at most one page per copy when Y is 128.
-    constexpr uint32_t pageTokens = 128U;
+    // Paged callers pass at most one page per copy when Y equals the page size.
+    // pageTokensLog2 defaults to 7 (128-token page) for the arch22/arch35 callers;
+    // the arch20 path passes 6 for 64-token pages.
+    const uint32_t pageTokens = 1U << pageTokensLog2;
     if (blockY == pageTokens && blocks == 1U) {
         const uint32_t block = static_cast<uint32_t>(indices.GetPhyAddr(firstSlot)[0]);
         if (block < kvYBlockNum && block < kvSeqlen / pageTokens) {
@@ -213,7 +220,7 @@ __aicore__ inline void Load(AscendC::LocalTensor<Element> dst, AscendC::GlobalTe
     }
 
     KvCopyGeometry geometry;
-    if (!MakeKvCopyGeometry(blockY, tokenStride, geometry)) {
+    if (!MakeKvCopyGeometry(blockY, tokenStride, geometry, pageTokensLog2)) {
         return;
     }
     if (TryEmitDenseRun<IS_QK>(dst, src, layout, indices, table, firstSlot, blocks, dstBegin, embed, tokenStride,
@@ -227,7 +234,9 @@ __aicore__ inline void Load(AscendC::LocalTensor<Element> dst, AscendC::GlobalTe
     if (plan != nullptr) {
         plan->count = 0U;
     }
-    const uint32_t validByLength = kvSeqlen == 0U ? 0U : ((kvSeqlen - 1U) >> (7U - geometry.pageBlockShift)) + 1U;
+    // Number of Y-sized blocks covered by the first kvSeqlen tokens: (kvSeqlen - 1) >> log2(blockY).
+    const uint32_t blockShiftY = pageTokensLog2 - geometry.pageBlockShift;
+    const uint32_t validByLength = kvSeqlen == 0U ? 0U : ((kvSeqlen - 1U) >> blockShiftY) + 1U;
     const uint32_t validBlocks = kvYBlockNum < validByLength ? kvYBlockNum : validByLength;
     uint64_t pending = 0, pendingPeer = 0, pendingSpan = 0;
     uint32_t length = 0, dealt = 0;

@@ -133,7 +133,19 @@ constexpr int64_t GBSA_RESIDUAL_BLOCK_MODE_FORCE = 1;
 constexpr uint64_t GBSA_RESIDUAL_BLOCK_MODE_TILING_OFFSET = 1000000000ULL;
 constexpr int64_t GBSA_LAYOUT_SPARSE_KVN_TOTALQB_KB = 4;
 
+constexpr uint32_t SOC_VER_310P_CODE = 2; // platform_ascendc::SocVersion::ASCEND310P
 constexpr uint32_t SOC_VER_950_CODE = 4;
+// ---- arch20 (Ascend310P / dav-m200) product contract ----
+constexpr uint32_t GBSA_ARCH20_HEAD_DIM = 256U;
+constexpr uint32_t GBSA_ARCH20_BLOCK_Y = 4U;
+constexpr uint32_t GBSA_ARCH20_KV_TILE = 512U;
+constexpr uint32_t GBSA_ARCH20_Q_TILE = 16U;
+constexpr uint32_t GBSA_ARCH20_MAX_BATCH = 32U;
+constexpr uint32_t GBSA_ARCH20_MAX_Q_TOKENS = 1024U;
+constexpr uint32_t GBSA_ARCH20_MAX_KV_HEADS = 2U;
+constexpr uint32_t GBSA_ARCH20_MAX_GROUP_SIZE = 16U;
+constexpr uint32_t GBSA_ARCH20_ZERO_SCRATCH_BYTES = 32U * 1024U;
+constexpr uint32_t GBSA_ARCH20_BARRIER_WORDS_PER_CORE = 8U;
 constexpr uint32_t GBSA_MAX_GROUP_SIZE = 128U;
 constexpr uint32_t GBSA_TILE_SIZE_16 = 16U;
 constexpr uint32_t GBSA_TILE_SIZE_32 = 32U;
@@ -196,11 +208,19 @@ ge::graphStatus GBSATiling::GetNpuInfo(gert::TilingContext* context)
                                                             "platform info and should be positive.");
         return ge::GRAPH_FAILED;
     }
-    // Task schedule is owned by AICPU metadata (saTotalTaskNum). Host only launches
-    // all AIC cores; idle cores exit when taskIdx >= metadata saTotalTaskNum.
-    blockDim_ = aicNum_;
     libapiSize_ = ascendcPlatform.GetLibApiWorkSpaceSize();
     socVer_ = static_cast<uint32_t>(ascendcPlatform.GetSocVersion());
+    // Task schedule is owned by AICPU metadata (saTotalTaskNum). Host only launches
+    // all AIC cores; idle cores exit when taskIdx >= metadata saTotalTaskNum.
+    // Ascend310P is a fuse-core product: the launch dimension is the AIV (=
+    // cube+vector) core count, resolved through CalcTschBlockDim.
+    blockDim_ = aicNum_;
+    if (socVer_ == SOC_VER_310P_CODE) {
+        const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
+        if (aivNum != 0U) {
+            blockDim_ = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum_, aivNum);
+        }
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -324,11 +344,16 @@ ge::graphStatus GBSATiling::ParseCapabilityAttrs(gert::TilingContext* context)
     if (residualModePtr != nullptr) {
         residualBlockMode_ = *residualModePtr;
     }
-    const bool residualModeSupported = residualBlockMode_ == GBSA_RESIDUAL_BLOCK_MODE_NONE ||
-                                       (residualBlockMode_ == GBSA_RESIDUAL_BLOCK_MODE_FORCE &&
-                                        (quantType_ == GBSA_QUANT_TYPE_NONE || IsMxfp4() ||
-                                         (socVer_ == SOC_VER_950_CODE && quantType_ == GBSA_QUANT_TYPE_MXFP8) ||
-                                         (socVer_ != SOC_VER_950_CODE && quantType_ == GBSA_QUANT_TYPE_INT8)));
+    // Ascend310P FP16 (mode A) explicitly requires residual_block_mode=1 support
+    // for the implicit 0..blockY-1 tail block; other non-950 SoCs keep the
+    // historical rule (non-quant residual is 950/INT8 only).
+    const bool residualModeSupported =
+        residualBlockMode_ == GBSA_RESIDUAL_BLOCK_MODE_NONE ||
+        (residualBlockMode_ == GBSA_RESIDUAL_BLOCK_MODE_FORCE &&
+         (quantType_ == GBSA_QUANT_TYPE_NONE || IsMxfp4() ||
+          (socVer_ == SOC_VER_950_CODE && quantType_ == GBSA_QUANT_TYPE_MXFP8) ||
+          (socVer_ != SOC_VER_950_CODE && quantType_ == GBSA_QUANT_TYPE_INT8) ||
+          (socVer_ == SOC_VER_310P_CODE && quantType_ == GBSA_QUANT_TYPE_NONE)));
     if (!residualModeSupported) {
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
             context->GetNodeName(), "residual_block_mode", std::to_string(residualBlockMode_).c_str(),
@@ -736,10 +761,14 @@ ge::graphStatus GBSATiling::ParseQueryKeyShapes(gert::TilingContext* context)
     blockSize_ = 0U;
     if (isPaged) {
         blockSize_ = static_cast<uint32_t>(k.GetDim(pageAxis));
-        if (blockSize_ != 128U) {
-            OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(context->GetNodeName(), "key",
-                                                      ("blockSize=" + std::to_string(blockSize_)).c_str(),
-                                                      "PA page size must be 128, independently of blockShapeY");
+        // Ascend310P additionally supports 64-token physical pages (B_kv=64); every
+        // other SoC keeps the 128-token page contract.
+        const bool pageSupported = (blockSize_ == 128U) || (socVer_ == SOC_VER_310P_CODE && blockSize_ == 64U);
+        if (!pageSupported) {
+            OP_LOGE_FOR_INVALID_SHAPEDIMS_WITH_REASON(
+                context->GetNodeName(), "key", ("blockSize=" + std::to_string(blockSize_)).c_str(),
+                socVer_ == SOC_VER_310P_CODE ? "Ascend310P PA page size must be 64 or 128" :
+                                               "PA page size must be 128, independently of blockShapeY");
             return ge::GRAPH_FAILED;
         }
         totalKvTokens_ *= blockSize_;
@@ -983,7 +1012,17 @@ ge::graphStatus GBSATiling::ParseInputTensors(gert::TilingContext* context)
 ge::graphStatus GBSATiling::CalculateWorkSpace(gert::TilingContext* context)
 {
     uint64_t pipelineWorkspaceSize = 0;
-    if (dataType_ == ge::DT_INT8) {
+    if (socVer_ == SOC_VER_310P_CODE) {
+        // arch20 Tier-1 dataflow: the only per-core pipeline scratch is the P
+        // relay slot (fp16 NZ, 16 KiB). S/O_tmp/O_acc live in UB.
+        mm1OutSize_ = static_cast<uint64_t>(blockDim_) * GBSA_ARCH20_Q_TILE * GBSA_ARCH20_KV_TILE * sizeof(uint16_t);
+        smOnlineOutSize_ = 0;
+        mm2OutSize_ = 0;
+        updateSize_ = 0;
+        pipelineWorkspaceSize = mm1OutSize_;
+        tilingData_->set_kvOffsetInfoOffset(0U);
+        tilingData_->set_kvOffsetTileWords(0U);
+    } else if (dataType_ == ge::DT_INT8) {
         using Int8Layout = GbsaKernelArch22::Int8::FullQuantLayout;
         const uint64_t rows = qBaseTile_;
         mm1OutSize_ =
@@ -1023,6 +1062,21 @@ ge::graphStatus GBSATiling::CalculateWorkSpace(gert::TilingContext* context)
             mm2OutSize_ =
                 static_cast<uint64_t>(blockDim_) * 2U * qBaseTile_ * AlignUp(embeddingSize_, 16U) * sizeof(float);
             pipelineWorkspaceSize = std::max(pipelineWorkspaceSize, mm2OutSize_);
+        }
+    }
+
+    // ---- arch20 scratch regions (per-core zero relay + fuse-core soft barrier) ----
+    if (socVer_ == SOC_VER_310P_CODE) {
+        const uint64_t zeroOffset = AlignUp(pipelineWorkspaceSize, GSA_FD_WORKSPACE_ALIGNMENT);
+        const uint64_t zeroBytes = static_cast<uint64_t>(blockDim_) * GBSA_ARCH20_ZERO_SCRATCH_BYTES;
+        const uint64_t barrierOffset = AlignUp(zeroOffset + zeroBytes, 32U);
+        const uint64_t barrierBytes =
+            static_cast<uint64_t>(blockDim_) * GBSA_ARCH20_BARRIER_WORDS_PER_CORE * sizeof(int32_t);
+        tilingData_->set_arch20ZeroScratchOffset(zeroOffset);
+        tilingData_->set_arch20BarrierOffset(barrierOffset);
+        pipelineWorkspaceSize = barrierOffset + barrierBytes;
+        if (BuildArch20MatmulTiling(context) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
         }
     }
 
@@ -1075,20 +1129,28 @@ ge::graphStatus GBSATiling::CalculateWorkSpace(gert::TilingContext* context)
     }
     uint64_t userWorkspaceSize = pipelineWorkspaceSize;
     if (fdStaticEnabled_) {
-        // saTotalTaskNum * 10 < physicalAicNum * 3.
+        // saTotalTaskNum * 10 < physicalAicNum * 3. The FD schedule is bounded by the
+        // ACTUAL launch dimension: on Ascend310P the fuse-core launch uses
+        // CalcTschBlockDim(aiv, aic, aiv) (7 on this platform), not the nominal cube
+        // count (8). arch22/arch35 keep aicNum_ (blockDim_ == aicNum_ there).
+        const uint32_t fdCoreLimit = (socVer_ == SOC_VER_310P_CODE) ? blockDim_ : aicNum_;
         const uint32_t maxNonEmptyBaseTaskNum =
-            aicNum_ == 0U ? 0U :
-                            std::min(GSA_FD_MAX_COMBINE_TASK_NUM, (aicNum_ * GSA_FD_BASE_TASK_GATE_NUMERATOR - 1U) /
-                                                                      GSA_FD_BASE_TASK_GATE_DENOMINATOR);
-        const uint32_t maxActiveCoreNum = std::min(aicNum_, GSA_FD_MAX_ACTIVE_CORE_NUM);
+            fdCoreLimit == 0U ? 0U :
+                                std::min(GSA_FD_MAX_COMBINE_TASK_NUM,
+                                         (fdCoreLimit * GSA_FD_BASE_TASK_GATE_NUMERATOR - 1U) /
+                                             GSA_FD_BASE_TASK_GATE_DENOMINATOR);
+        const uint32_t maxActiveCoreNum = std::min(fdCoreLimit, GSA_FD_MAX_ACTIVE_CORE_NUM);
         // The base-task intervals and active-core intervals are two continuous
         // partitions of the same flat task range, count is bounded by Bmax + Cmax - 1.
         fdPartialCapacity_ = maxNonEmptyBaseTaskNum == 0U || maxActiveCoreNum == 0U ?
                                  0U :
                                  maxNonEmptyBaseTaskNum + maxActiveCoreNum - 1U;
-        // Each FD partial task is split across two Vector sub-blocks. Reserve the larger half of groupSize and
-        // align each sub-block's FP32 LSE slice to 8 elements (32 bytes) for GM DataCopy alignment.
-        fdLseSubStride_ = ((groupSize_ + 1U) / 2U + 7U) / 8U * 8U;
+        // Each FD partial task is split across two Vector sub-blocks on arch22. Reserve the larger
+        // half of groupSize and align each sub-block's FP32 LSE slice to 8 elements (32 bytes) for
+        // GM DataCopy alignment. The arch20 fuse core (Ascend310P) has one sub-block and reads all
+        // groupSize rows, so its slot must cover the full row count instead of half of it.
+        fdLseSubStride_ = (socVer_ == SOC_VER_310P_CODE) ? ((groupSize_ + 7U) / 8U * 8U) :
+                                                           ((groupSize_ + 1U) / 2U + 7U) / 8U * 8U;
         fdPartialLseOffset_ = AlignUp(pipelineWorkspaceSize, GSA_FD_WORKSPACE_ALIGNMENT);
         const uint64_t partialLseSize =
             static_cast<uint64_t>(fdPartialCapacity_) * 2U * fdLseSubStride_ * sizeof(float) * (IsMxfp4() ? 2U : 1U);
@@ -1508,6 +1570,178 @@ ge::graphStatus GBSATiling::CheckInt8Config(gert::TilingContext* context)
     return ge::GRAPH_SUCCESS;
 }
 
+// ---------------------------------------------------------------------------
+// Ascend310P (dav-m200 / arch20) FP16 contract.
+//
+// Accepted envelope (product spec §3.3/§3.4):
+//   FP16 Q/K/V/O, D = 256, TND Q + PA_BBND paged KV, page size 64 or 128,
+//   quantType 0, softmaxPrecision 0, return_softmax_lse 0, B <= 32, T <= 1024,
+//   Nkv <= 2.
+//   - mode A (per-query): blockShape [1, 4], maskType 0/1, residual 0/1.
+//   - mode B (union, implemented in Milestone B): blockShape [8, 4], maskType 3,
+//     exactMask bitmap required, residual 0, no Flash-Decoding.
+// Everything else fails loud.
+// ---------------------------------------------------------------------------
+ge::graphStatus GBSATiling::CheckArch20Config(gert::TilingContext* context)
+{
+    if (dataType_ != ge::DT_FLOAT16) {
+        OP_LOGE(context->GetNodeName(),
+                "Ascend310P GBSA supports FP16 query/key/value only, got dtype %d.",
+                static_cast<int32_t>(dataType_));
+        return ge::GRAPH_FAILED;
+    }
+    const auto* outDesc = context->GetOutputDesc(ATTENTION_OUT_INDEX);
+    if (outDesc == nullptr || outDesc->GetDataType() != ge::DT_FLOAT16) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires an FP16 attention_out.");
+        return ge::GRAPH_FAILED;
+    }
+    attentionOutDtype_ = ge::DT_FLOAT16;
+    if (quantType_ != GBSA_QUANT_TYPE_NONE || softmaxPrecision_ != 0U || returnSoftmaxlse_) {
+        OP_LOGE(context->GetNodeName(),
+                "Ascend310P GBSA requires quantType=0, softmaxPrecision=0 and return_softmax_lse=0 "
+                "(got quantType=%lld, softmaxPrecision=%u, lse=%d).",
+                static_cast<long long>(quantType_), softmaxPrecision_, static_cast<int32_t>(returnSoftmaxlse_));
+        return ge::GRAPH_FAILED;
+    }
+    if (layoutQ_ != "TND" || layoutKv_ != "PA_BBND" || !isPaged_) {
+        OP_LOGE(context->GetNodeName(),
+                "Ascend310P GBSA requires TND query with PA_BBND paged KV (got layout_q=%s, layout_kv=%s, paged=%d).",
+                layoutQ_.c_str(), layoutKv_.c_str(), static_cast<int32_t>(isPaged_));
+        return ge::GRAPH_FAILED;
+    }
+    if (embeddingSize_ != GBSA_ARCH20_HEAD_DIM) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires headDim=256, got %u.", embeddingSize_);
+        return ge::GRAPH_FAILED;
+    }
+    if (maskType_ != 1 && maskType_ != GBSA_MASK_TYPE_UNION) {
+        OP_LOGE(context->GetNodeName(),
+                "Ascend310P GBSA mask_type must be 1 (causal mode A) or 3 (union mode B); "
+                "mask_type=0 is not part of the 310P product contract, got %lld.",
+                static_cast<long long>(maskType_));
+        return ge::GRAPH_FAILED;
+    }
+    if (maskType_ == GBSA_MASK_TYPE_UNION) {
+        // Mode B: union group of 8 query tokens, exactMask bitmap, no residual
+        // and no Flash-Decoding (combineTaskNum must be 0).
+        if (blockShapeX_ != GBSA_SUPPORTED_UNION_SIZE || blockShapeY_ != GBSA_ARCH20_BLOCK_Y) {
+            OP_LOGE(context->GetNodeName(), "Ascend310P GBSA union mode requires block_shape [%u, %u], got [%u, %u].",
+                    GBSA_SUPPORTED_UNION_SIZE, GBSA_ARCH20_BLOCK_Y, blockShapeX_, blockShapeY_);
+            return ge::GRAPH_FAILED;
+        }
+        if (residualBlockMode_ != GBSA_RESIDUAL_BLOCK_MODE_NONE) {
+            OP_LOGE(context->GetNodeName(), "Ascend310P GBSA union mode requires residual_block_mode=0.");
+            return ge::GRAPH_FAILED;
+        }
+        if (context->GetOptionalInputTensor(ATTEN_MASK_INDEX) == nullptr) {
+            OP_LOGE(context->GetNodeName(), "Ascend310P GBSA union mode requires atten_mask (exactMask bitmap).");
+            return ge::GRAPH_FAILED;
+        }
+        if (qBlockNum_ > GBSA_ARCH20_MAX_Q_TOKENS) {
+            OP_LOGE(context->GetNodeName(), "Ascend310P GBSA union group capacity must be <= %u, got %u.",
+                    GBSA_ARCH20_MAX_Q_TOKENS, qBlockNum_);
+            return ge::GRAPH_FAILED;
+        }
+        fdStaticEnabled_ = false;
+        return ge::GRAPH_SUCCESS;
+    }
+    if (blockShapeX_ != 1U || blockShapeY_ != GBSA_ARCH20_BLOCK_Y) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires block_shape [1, %u], got [%u, %u].",
+                GBSA_ARCH20_BLOCK_Y, blockShapeX_, blockShapeY_);
+        return ge::GRAPH_FAILED;
+    }
+    if (blockSize_ != 64U && blockSize_ != 128U) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA page size must be 64 or 128, got %u.", blockSize_);
+        return ge::GRAPH_FAILED;
+    }
+    if (batch_ > GBSA_ARCH20_MAX_BATCH || totalQTokens_ > GBSA_ARCH20_MAX_Q_TOKENS ||
+        qBlockNum_ > GBSA_ARCH20_MAX_Q_TOKENS) {
+        OP_LOGE(context->GetNodeName(),
+                "Ascend310P GBSA requires batch <= %u and T <= %u blocks (got batch=%u, qBlocks=%u, tokens=%llu).",
+                GBSA_ARCH20_MAX_BATCH, GBSA_ARCH20_MAX_Q_TOKENS, batch_, qBlockNum_,
+                static_cast<unsigned long long>(totalQTokens_));
+        return ge::GRAPH_FAILED;
+    }
+    if (kvHeads_ > GBSA_ARCH20_MAX_KV_HEADS) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA supports at most %u KV heads, got %u.",
+                GBSA_ARCH20_MAX_KV_HEADS, kvHeads_);
+        return ge::GRAPH_FAILED;
+    }
+    if (groupSize_ == 0U || groupSize_ > GBSA_ARCH20_MAX_GROUP_SIZE) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires 1 <= groupSize <= %u, got %u.",
+                GBSA_ARCH20_MAX_GROUP_SIZE, groupSize_);
+        return ge::GRAPH_FAILED;
+    }
+    if (isConsistentTopk_) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires is_consistent_topk=false.");
+        return ge::GRAPH_FAILED;
+    }
+    // Same split-K gate as the arch22 FP16 path: sparse topK below 12 keeps the
+    // task on one core; larger topK uses the metadata FD schedule across cores.
+    fdStaticEnabled_ = topK_ >= 12U;
+    return ge::GRAPH_SUCCESS;
+}
+
+// Two high-level Matmul tilings, probe-proven on dav-m200:
+//   QK: A=Q[16,256] L1 NZ, B=K[512,256] L1 NZ transposed, C=UB NZ fp32, K=256
+//   PV: A=P[16,512] L1 NZ, B=V[512,256] L1 NZ,            C=UB NZ fp32, K=512
+// baseK is forced to 64 (MatmulApiTiling does not emit the required K split on
+// this SDK). The kernel derives per-round offsets from the returned
+// singleCoreN/baseN, never from a hard-coded 128/256.
+ge::graphStatus GBSATiling::BuildArch20MatmulTiling(gert::TilingContext* context)
+{
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    constexpr int32_t baseK = 64;
+
+    auto build = [&](int32_t m, int32_t n, int32_t k, bool bTrans, uint8_t* out) -> ge::graphStatus {
+        matmul_tiling::MatmulApiTiling api(ascendcPlatform);
+        api.SetAType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
+                     matmul_tiling::DataType::DT_FLOAT16, false);
+        api.SetBType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
+                     matmul_tiling::DataType::DT_FLOAT16, bTrans);
+        api.SetCType(matmul_tiling::TPosition::VECIN, matmul_tiling::CubeFormat::NZ, matmul_tiling::DataType::DT_FLOAT);
+        api.SetOrgShape(m, n, k);
+        api.SetShape(m, n, k);
+        api.EnableBias(false);
+        api.SetFixSplit(m, n >= 128 ? 128 : n, baseK);
+        api.SetBufferSpace(-1, -1, -1);
+        AscendC::tiling::TCubeTiling raw{};
+        if (api.GetTiling(raw) != 0) {
+            OP_LOGE(context->GetNodeName(), "Ascend310P MatmulApiTiling failed for M=%d N=%d K=%d.", m, n, k);
+            return ge::GRAPH_FAILED;
+        }
+        if (raw.singleCoreN != n || raw.singleCoreK != k || raw.singleCoreM != m) {
+            OP_LOGE(context->GetNodeName(),
+                    "Ascend310P MatmulApiTiling returned unexpected split M/N/K=%d/%d/%d for %d/%d/%d.",
+                    raw.singleCoreM, raw.singleCoreN, raw.singleCoreK, m, n, k);
+            return ge::GRAPH_FAILED;
+        }
+        if (raw.baseN <= 0 || raw.baseM <= 0 || (n % raw.baseN) != 0 || (m % raw.baseM) != 0) {
+            OP_LOGE(context->GetNodeName(), "Ascend310P Matmul tiling baseM/baseN %d/%d incompatible with %d/%d.",
+                    raw.baseM, raw.baseN, m, n);
+            return ge::GRAPH_FAILED;
+        }
+        raw.baseK = baseK;
+        raw.stepKa = k / baseK;
+        raw.stepKb = k / baseK;
+        for (size_t i = 0; i < sizeof(AscendC::tiling::TCubeTiling); ++i) {
+            out[i] = reinterpret_cast<const uint8_t*>(&raw)[i];
+        }
+        return ge::GRAPH_SUCCESS;
+    };
+
+    std::vector<uint8_t> qk(sizeof(AscendC::tiling::TCubeTiling));
+    std::vector<uint8_t> pv(sizeof(AscendC::tiling::TCubeTiling));
+    if (build(static_cast<int32_t>(GBSA_ARCH20_Q_TILE), static_cast<int32_t>(GBSA_ARCH20_KV_TILE),
+              static_cast<int32_t>(GBSA_ARCH20_HEAD_DIM), true, qk.data()) != ge::GRAPH_SUCCESS ||
+        build(static_cast<int32_t>(GBSA_ARCH20_Q_TILE), static_cast<int32_t>(GBSA_ARCH20_HEAD_DIM),
+              static_cast<int32_t>(GBSA_ARCH20_KV_TILE), false, pv.data()) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    tilingData_->set_arch20QkTiling(qk.data());
+    tilingData_->set_arch20PvTiling(pv.data());
+    return ge::GRAPH_SUCCESS;
+}
+
 ge::graphStatus GBSATiling::CheckMxfp4Config(gert::TilingContext* context)
 {
     if (quantType_ != GBSA_QUANT_TYPE_A4C4 || dataType_ != ge::DT_FLOAT4_E2M1 || socVer_ != SOC_VER_950_CODE ||
@@ -1620,6 +1854,12 @@ ge::graphStatus GBSATiling::CheckMxfp4Config(gert::TilingContext* context)
 
 ge::graphStatus GBSATiling::CheckQuantConfig(gert::TilingContext* context)
 {
+    // Ascend310P has its own FP16-only product envelope; it must not fall through
+    // the arch22/arch35 capability matrix (which rejects 64-token pages and the
+    // non-quant residual block).
+    if (socVer_ == SOC_VER_310P_CODE) {
+        return CheckArch20Config(context);
+    }
     if (quantType_ == GBSA_QUANT_TYPE_A4C4 || dataType_ == ge::DT_FLOAT4_E2M1) {
         return CheckMxfp4Config(context);
     }
@@ -2309,6 +2549,22 @@ ge::graphStatus GBSATiling::GetTiling(gert::TilingContext* context, GenericBlock
             kL1BufNum_ = std::min(3U, pairs);
             vL1BufNum_ = kL1BufNum_;
         }
+    } else if (socVer_ == SOC_VER_310P_CODE) {
+        // arch20 mode A: one 16-row fractal of GQA heads against a 512-token kv
+        // tile. Rows are always padded to 16 (groupSize <= 16); L1/UB stay in the
+        // single-buffered Tier-1 layout that the Stage-2 probe validated.
+        qBaseTile_ = GBSA_ARCH20_Q_TILE;
+        kvBaseTile_ = GBSA_ARCH20_KV_TILE;
+        mm1L1TileM_ = qBaseTile_;
+        mm1L1TileN_ = kvBaseTile_;
+        mm1L1TileKLeft_ = mm1L1TileKRight_ = embeddingSize_;
+        mm2L1TileM_ = qBaseTile_;
+        mm2L1TileN_ = embeddingSize_;
+        mm2L1TileKLeft_ = mm2L1TileKRight_ = kvBaseTile_;
+        qL1BufNum_ = 1U;
+        kL1BufNum_ = 1U;
+        vL1BufNum_ = 1U;
+        pL1BufNum_ = 1U;
     } else if (socVer_ != SOC_VER_950_CODE) {
         if (maskType_ == GBSA_MASK_TYPE_UNION) {
             // At D=256 the Arch22 union kernel shares the second K buffer with P.

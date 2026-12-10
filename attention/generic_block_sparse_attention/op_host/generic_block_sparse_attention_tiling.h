@@ -148,6 +148,14 @@ TILING_DATA_FIELD_DEF(uint64_t, vScaleStride0);
 TILING_DATA_FIELD_DEF(float, log2Cx);
 TILING_DATA_FIELD_DEF(float, log2CxCeil);
 TILING_DATA_FIELD_DEF(uint32_t, returnSoftmaxLse);
+// ---- arch20 (Ascend310P) append-only fields -------------------------------
+// Appended at the end so all pre-existing offsets are unchanged for the
+// arch22/arch35 device paths. Consumed only by op_kernel/arch20.
+TILING_DATA_FIELD_DEF(uint64_t, arch20ZeroScratchOffset)
+TILING_DATA_FIELD_DEF(uint64_t, arch20BarrierOffset)
+// MatmulApiTiling output (QK: M=16,N=512,K=256 transposed-B; PV: M=16,N=256,K=512).
+TILING_DATA_FIELD_DEF_ARR(uint8_t, sizeof(AscendC::tiling::TCubeTiling), arch20QkTiling)
+TILING_DATA_FIELD_DEF_ARR(uint8_t, sizeof(AscendC::tiling::TCubeTiling), arch20PvTiling)
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(GenericBlockSparseAttention, GenericBlockSparseAttentionTilingData)
 
@@ -191,6 +199,14 @@ private:
     ge::graphStatus CheckQuantConfig(gert::TilingContext* context);
     ge::graphStatus CheckInt8Config(gert::TilingContext* context);
     ge::graphStatus CheckMxfp4Config(gert::TilingContext* context);
+    // Ascend310P (dav-m200 / arch20) FP16 mode A contract. Fail-loud for every
+    // dtype/layout/attr outside the product envelope; no native fallback exists.
+    ge::graphStatus CheckArch20Config(gert::TilingContext* context);
+    ge::graphStatus BuildArch20MatmulTiling(gert::TilingContext* context);
+    bool IsArch20() const
+    {
+        return socVer_ == 2U; // platform_ascendc::SocVersion::ASCEND310P
+    }
     ge::graphStatus CheckMetadata(gert::TilingContext* context);
     ge::graphStatus CheckReservedOptionalInputs(gert::TilingContext* context);
     ge::graphStatus CheckMxfp8Scales(gert::TilingContext* context);

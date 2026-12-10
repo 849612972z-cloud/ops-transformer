@@ -6,7 +6,7 @@
 - <term>Atlas A3系列产品</term>：支持
 - <term>Atlas A2系列产品</term>：支持
 - <term>Atlas 200I/500 A2推理产品</term>：不支持
-- <term>Atlas推理系列产品</term>：不支持
+- <term>Atlas推理系列产品</term>：支持
 - <term>Atlas训练系列产品</term>：不支持
 
 ## 功能说明
@@ -239,6 +239,7 @@
 - <term>Ascend 950PR&950DT系列产品</term> 常规 FP8（`quantType=5`、`maskType=1`）高精模式（`softmaxPrecision=0`）仅支持 `headDim=128` 和 `1≤groupSize≤16`。Q/KV 支持 `TND/TND`、`BSND/BSND`、`BNSD/BNSD`，以及上述三种 Q 布局分别搭配 `PA_BBND` 或 `PA_BNBD`。 低精模式（`softmaxPrecision=1`）仅支持 `TND/PA_BBND`，且关闭 LSE。
 
 - <term>Atlas A2系列产品</term>和<term>Atlas A3系列产品</term>的INT8全量化场景：`quantType=7`，Q/K/V的数据类型为INT8；`headDim`为1～256，Q head数必须是KV head数的整数倍，分组大小为1～16；Q支持TND、BSND、BNSD，KV为与Q相同的非PA布局或PA_BBND/PA_BNBD；PA的`blockSize=128`；`blockShape=[1,Y]`，Y为1、2、4、8、16、32、64、128；`maskType=0/1`、`residualBlockMode=0/1`、`softmaxPrecision=0`。TND Q可选传入`sequsedQOptional`，用于指定各batch存储段内的有效token数。mode=1隐式追加可见范围末尾的不完整块，不占用topK及`sparseBlockCount`。
+- <term>Atlas推理系列产品</term>（Ascend310P，8核）仅支持FP16主算子的非量化Metadata：`quantType=0`，`quantType=7`（INT8）在310P直接返回`ACLNN_ERR_PARAM_INVALID`。模式A：`blockShape=[1,4]`、`maskType=1`、`residualBlockMode=1`（每个有效query token视为一个虚拟请求，`B_eff=T`）；模式B（Union）：`blockShape=[8,4]`、`maskType=3`、`residualBlockMode=0`（`G=ΣceilDiv(qEffectiveLen_i,8)`，要求`0 < G <= sparseBlockIdx`第二维）。规模约束：`B≤32`、`T≤1024`、`G≤128`、`numKvHeads∈{1,2}`、分页KV页大小`B_kv∈{64,128}`；消费者核数为8，`fdActiveCoreNum`与decode/combine有效槽位不超过8。输出仍为v8 `INT32[1024]`，保留区272..1023保持全0。
 
 ## 调用说明
 

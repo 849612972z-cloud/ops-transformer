@@ -181,6 +181,106 @@ public:
                        ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16, ge::DT_BF16})
             .FormatList({ge::FORMAT_ND});
         this->AICore().AddConfig("ascend950", aicoreConfig950);
+
+        // Ascend310P (dav-m200 / arch20): FP16-only per-query mode A contract.
+        // BF16/FP8/INT8/FP4 and every quant scale stay unregistered; the tiling
+        // and aclnn layers additionally fail loud on any out-of-contract request.
+        OpAICoreConfig aicoreConfig310p;
+        aicoreConfig310p.Input("query")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("key")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND})
+            .IgnoreContiguous();
+        aicoreConfig310p.Input("value")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND})
+            .IgnoreContiguous();
+        aicoreConfig310p.Input("sparse_block_idx")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("sparse_block_count")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("metadata")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("atten_mask")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_BOOL, ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("q_dequant_scale")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_FLOAT})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("k_dequant_scale")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_FLOAT})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("v_dequant_scale")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_FLOAT})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("p_quant_scale")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_FLOAT})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("cu_seq_lengths_q")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT64})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("cu_seq_lengths_kv")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT64})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("seqused_q")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("seqused_kv")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Input("block_table")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_INT32})
+            .FormatList({ge::FORMAT_ND})
+            .AutoContiguous();
+        aicoreConfig310p.Output("attention_out")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND});
+        aicoreConfig310p.Output("softmax_lse")
+            .ParamType(OPTIONAL)
+            .DataTypeList({ge::DT_FLOAT})
+            .FormatList({ge::FORMAT_ND});
+        aicoreConfig310p.DynamicCompileStaticFlag(true)
+            .DynamicFormatFlag(true)
+            .DynamicRankSupportFlag(true)
+            .DynamicShapeSupportFlag(true)
+            .NeedCheckSupportFlag(false)
+            .PrecisionReduceFlag(true);
+        this->AICore().AddConfig("ascend310p", aicoreConfig310p);
     }
 };
 

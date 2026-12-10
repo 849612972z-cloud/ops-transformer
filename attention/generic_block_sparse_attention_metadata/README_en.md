@@ -8,7 +8,7 @@ English | [简体中文](./README.md)
 - <term>Atlas A3 products</term>: supported
 - <term>Atlas A2 products</term>: supported
 - <term>Atlas 200I/500 A2 inference products</term>: not supported
-- <term>Atlas inference products</term>: not supported
+- <term>Atlas inference products</term>: supported
 - <term>Atlas training products</term>: not supported
 
 ## Description
@@ -241,6 +241,7 @@ English | [简体中文](./README.md)
 - On <term>Ascend 950PR&950DT products</term>, regular FP8 (`quantType=5`, `maskType=1`) with `softmaxPrecision=0` requires `headDim=128` and `1≤groupSize≤16`. Supported Q/KV layouts are `TND/TND`, `BSND/BSND`, `BNSD/BNSD`, and each Q layout paired with `PA_BBND` or `PA_BNBD`. Low precision (`softmaxPrecision=1`) supports only `TND/PA_BBND` with LSE disabled.
 
 - INT8 quantization on <term>Atlas A2 products</term> and <term>Atlas A3 products</term> (quantType=7): D is 1..256 and the GQA group size is 1..16. Q supports TND, BSND, and BNSD; KV uses the same nonpaged layout as Q or PA_BBND/PA_BNBD with 128-token pages. blockShape=[1,Y], with Y in {1,2,4,8,16,32,64,128}; maskType=0/1, residualBlockMode=0/1, and softmaxPrecision=0. For TND Q, optional sequsedQ specifies the valid token count in each storage segment. Metadata and attention must use matching inputs and attributes.
+- <term>Atlas inference products</term> (Ascend310P, 8 cores) support metadata for the FP16 main operator only: `quantType=0`; `quantType=7` (INT8) returns `ACLNN_ERR_PARAM_INVALID` on 310P. Mode A uses `blockShape=[1,4]`, `maskType=1`, `residualBlockMode=1` (each effective query token is one virtual request, `B_eff=T`); Mode B (Union) uses `blockShape=[8,4]`, `maskType=3`, `residualBlockMode=0` (`G=sum(ceilDiv(qEffectiveLen_i,8))` with `0 < G <= dim1` of `sparseBlockIdx`). Scale limits: `B<=32`, `T<=1024`, `G<=128`, `numKvHeads` in {1,2}, and paged-KV page size `B_kv` in {64,128}. The consumer core count is 8; `fdActiveCoreNum` and valid decode/combine slots must not exceed 8. The output remains v8 `INT32[1024]`, and reserved words 272..1023 stay zero.
 
 ## Calling Instructions
 
