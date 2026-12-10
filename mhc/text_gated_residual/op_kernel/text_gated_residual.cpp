@@ -10,6 +10,12 @@
 
 #include "kernel_operator.h"
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+#include "lib/matmul_intf.h"
+#include "text_gated_residual_tiling_data_arch20.h"
+#include "arch20/text_gated_residual_arch20.h"
+#else
+
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
 // v220 MIX 包装会调用 matmul::clearWorkspace。只引入声明，计算仍走 Catlass。
 #include "lib/matmul_intf.h"
@@ -112,12 +118,33 @@ __aicore__ inline void RunHcA2FullB(GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_AD
 
 #endif
 } // namespace
+#endif // defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
 
 extern "C" __global__ __aicore__ void text_gated_residual(GM_ADDR x, GM_ADDR w_down, GM_ADDR w_up, GM_ADDR w_gate,
                                                           GM_ADDR gamma, GM_ADDR mixed, GM_ADDR inject, GM_ADDR inv_rms,
                                                           GM_ADDR down_pre_act, GM_ADDR up_pre_act, GM_ADDR workspace,
                                                           GM_ADDR tiling)
 {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
+    (void)inv_rms;
+    (void)down_pre_act;
+    (void)up_pre_act;
+    REGISTER_TILING_DEFAULT(TextGatedResidualArch20TilingData);
+    GET_TILING_DATA_WITH_STRUCT(TextGatedResidualArch20TilingData, tilingData, tiling);
+    if (tilingData.M == 0u) {
+        return;
+    }
+    if (workspace == nullptr) {
+        return;
+    }
+    GM_ADDR userWs = AscendC::GetUserWorkspace(workspace);
+    if (userWs == nullptr) {
+        return;
+    }
+    AscendC::TPipe pipe;
+    HcArch20::RunTextGatedResidualArch20(x, w_down, w_up, w_gate, gamma, mixed, inject, userWs, &tilingData, &pipe);
+    return;
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     KERNEL_TASK_TYPE(0, KERNEL_TYPE_MIX_AIC_1_2);
     KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
@@ -258,4 +285,5 @@ extern "C" __global__ __aicore__ void text_gated_residual(GM_ADDR x, GM_ADDR w_d
                                           up_pre_act, userWs, tiling, tilingData);
 #endif
     }
+#endif // defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2002)
 }

@@ -10,14 +10,19 @@
 
 #include "text_gated_residual_tiling.h"
 #include "../op_kernel/catlass_hc_forward_mul_sum_tiling_data.h"
+#include "../op_kernel/text_gated_residual_tiling_data_arch20.h"
 #include "platform/soc_spec.h"
+#include "log/log.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <initializer_list>
 #include <register/op_impl_registry.h>
 #include "tiling/platform/platform_ascendc.h"
+#include "tiling/tiling_api.h"
 
 namespace {
 constexpr int64_t HC_ACTIVATION_RANK = 3;
@@ -94,6 +99,180 @@ bool CheckedWorkspaceBytes(const HcForwardMulSumTilingData& t, bool isA2, bool f
     return t.needBackward || AddProduct(bytes, {m, d, t.szT});
 }
 
+ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
+                                                platform_ascendc::PlatformAscendC& ascendcPlatform,
+                                                int64_t B, int64_t S, uint32_t M, uint32_t D, uint32_t R, uint32_t H,
+                                                uint32_t C, bool hasWGate, uint32_t needBackward, float eps)
+{
+    OP_CHECK_IF(needBackward != 0u,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 does not support need_backward=true."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(C < 2u || C > 10u || H < 16u || (H % 16u != 0u) || R < 16u || (R % 16u != 0u),
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                       "DAV_2002 requires 2<=C<=10, H>=16 (H%16==0), R>=16 (R%16==0)."),
+                return ge::GRAPH_FAILED);
+
+    const auto* xDesc = context->GetInputDesc(INPUT_X);
+    const auto* wdDesc = context->GetInputDesc(INPUT_W_DOWN);
+    const auto* wuDesc = context->GetInputDesc(INPUT_W_UP);
+    OP_CHECK_IF(xDesc == nullptr || wdDesc == nullptr || wuDesc == nullptr ||
+                    xDesc->GetDataType() != ge::DT_FLOAT16 || wdDesc->GetDataType() != ge::DT_FLOAT16 ||
+                    wuDesc->GetDataType() != ge::DT_FLOAT16,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 only supports DT_FLOAT16 activations/weights."),
+                return ge::GRAPH_FAILED);
+
+    // Optional inputs must be addressed by IR index: GetInputDesc() uses the packed runtime index, which
+    // shifts once an earlier optional input (w_gate) is absent, and then returns nullptr.
+    if (hasWGate) {
+        const auto* gateShape = context->GetOptionalInputShape(INPUT_W_GATE);
+        const auto* gateDesc = context->GetOptionalInputDesc(INPUT_W_GATE);
+        OP_CHECK_IF(gateShape == nullptr || gateDesc == nullptr || gateDesc->GetDataType() != ge::DT_FLOAT16 ||
+                        gateShape->GetStorageShape().GetDimNum() != HC_WEIGHT_RANK ||
+                        gateShape->GetStorageShape().GetDim(0) != static_cast<int64_t>(C) ||
+                        gateShape->GetStorageShape().GetDim(1) != static_cast<int64_t>(D),
+                    OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 invalid w_gate shape or dtype."),
+                    return ge::GRAPH_FAILED);
+    }
+
+    uint32_t hasGamma = 0u;
+    const auto* gammaShape = context->GetOptionalInputShape(INPUT_GAMMA);
+    if (gammaShape != nullptr) {
+        const auto* gammaDesc = context->GetOptionalInputDesc(INPUT_GAMMA);
+        OP_CHECK_IF(gammaDesc == nullptr || gammaDesc->GetDataType() != ge::DT_FLOAT ||
+                        gammaShape->GetStorageShape().GetDimNum() != 1 ||
+                        gammaShape->GetStorageShape().GetShapeSize() != static_cast<int64_t>(D),
+                    OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 invalid gamma shape or dtype."),
+                    return ge::GRAPH_FAILED);
+        hasGamma = 1u;
+    }
+
+    auto* rawTilingData = context->GetRawTilingData();
+    OP_CHECK_IF(rawTilingData == nullptr ||
+                    rawTilingData->GetCapacity() < sizeof(TextGatedResidualArch20TilingData),
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 raw tiling buffer capacity too small."),
+                return ge::GRAPH_FAILED);
+
+    const uint32_t hTile = HcArch20Common::HC20_H_TILE_PATH_A;
+    const uint32_t kChunk = HcArch20Common::HC20_K_CHUNK_MAX;
+    const uint32_t useCombine = hasWGate ? 1u : 0u;
+
+    if (B == 0 || S == 0) {
+        TextGatedResidualArch20TilingData emptyTiling{};
+        emptyTiling.M = 0u;
+        emptyTiling.D = D;
+        emptyTiling.R = R;
+        emptyTiling.H = H;
+        emptyTiling.C = C;
+        emptyTiling.usedCoreNum = 1u;
+        emptyTiling.mTile = HcArch20Common::HC20_M_TILE_PATH_A;
+        emptyTiling.hTile = hTile;
+        emptyTiling.kChunk = kChunk;
+        emptyTiling.useCombine = useCombine;
+        emptyTiling.hasGamma = hasGamma;
+        emptyTiling.pathMode = HcArch20Common::HC20_PATH_A_MSPLIT;
+        emptyTiling.eps = eps;
+        std::memcpy(rawTilingData->GetData(), &emptyTiling, sizeof(emptyTiling));
+        rawTilingData->SetDataSize(sizeof(emptyTiling));
+        context->SetBlockDim(1);
+        context->SetScheduleMode(1);
+        context->SetTilingKey(0);
+        context->GetWorkspaceSizes(1)[0] = 0;
+        return ge::GRAPH_SUCCESS;
+    }
+
+    const uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
+    const uint32_t usedCoreNum =
+        (aicNum > 0u) ? std::min<uint32_t>(aicNum, HcArch20Common::HC20_MAX_CORES) : HcArch20Common::HC20_MAX_CORES;
+    const bool usePathB = HcArch20Common::IsPathBEligible(usedCoreNum, C, H, R);
+    const uint32_t pathMode = usePathB ? HcArch20Common::HC20_PATH_B_NSPLIT : HcArch20Common::HC20_PATH_A_MSPLIT;
+    const uint32_t mTile = usePathB ? HcArch20Common::SelectPathBMTile(M) : HcArch20Common::HC20_M_TILE_PATH_A;
+
+    matmul_tiling::MatmulApiTiling mm(ascendcPlatform);
+    mm.SetAType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
+                matmul_tiling::DataType::DT_FLOAT16, false);
+    mm.SetBType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
+                matmul_tiling::DataType::DT_FLOAT16, true);
+    mm.SetCType(matmul_tiling::TPosition::VECIN, matmul_tiling::CubeFormat::NZ,
+                matmul_tiling::DataType::DT_FLOAT);
+    mm.SetOrgShape(static_cast<int32_t>(mTile), static_cast<int32_t>(HcArch20Common::HC20_BASE_N),
+                   static_cast<int32_t>(kChunk));
+    mm.SetShape(static_cast<int32_t>(mTile), static_cast<int32_t>(HcArch20Common::HC20_BASE_N),
+                static_cast<int32_t>(kChunk));
+    mm.EnableBias(false);
+    mm.SetFixSplit(static_cast<int32_t>(mTile), static_cast<int32_t>(HcArch20Common::HC20_BASE_N),
+                   static_cast<int32_t>(HcArch20Common::HC20_BASE_K));
+    mm.SetBufferSpace(-1, -1, -1);
+
+    AscendC::tiling::TCubeTiling rawMmTiling{};
+    OP_CHECK_IF(mm.GetTiling(rawMmTiling) != 0,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 MatmulApiTiling::GetTiling failed."),
+                return ge::GRAPH_FAILED);
+
+    // Mandatory manual override on CANN 9.1.0 dav-m200: SetFixSplit does not produce baseK=64 (E4).
+    const int32_t expectedStepK = static_cast<int32_t>(kChunk / HcArch20Common::HC20_BASE_K);
+    rawMmTiling.baseM = static_cast<int32_t>(mTile);
+    rawMmTiling.baseN = static_cast<int32_t>(HcArch20Common::HC20_BASE_N);
+    rawMmTiling.baseK = static_cast<int32_t>(HcArch20Common::HC20_BASE_K);
+    rawMmTiling.stepM = 1;
+    rawMmTiling.stepN = 1;
+    rawMmTiling.stepKa = expectedStepK;
+    rawMmTiling.stepKb = expectedStepK;
+    rawMmTiling.depthA1 = expectedStepK;
+    rawMmTiling.depthB1 = expectedStepK;
+
+    OP_CHECK_IF(rawMmTiling.usedCoreNum != 1 ||
+                    rawMmTiling.singleCoreM != static_cast<int32_t>(mTile) ||
+                    rawMmTiling.singleCoreN != static_cast<int32_t>(HcArch20Common::HC20_BASE_N) ||
+                    rawMmTiling.singleCoreK != static_cast<int32_t>(kChunk) ||
+                    rawMmTiling.baseM != static_cast<int32_t>(mTile) ||
+                    rawMmTiling.baseN != static_cast<int32_t>(HcArch20Common::HC20_BASE_N) ||
+                    rawMmTiling.baseK != static_cast<int32_t>(HcArch20Common::HC20_BASE_K) ||
+                    rawMmTiling.stepKa != expectedStepK ||
+                    rawMmTiling.stepKb != expectedStepK,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                       "Unexpected DAV_2002 TCubeTiling fields after manual override."),
+                return ge::GRAPH_FAILED);
+
+    TextGatedResidualArch20TilingData arch20{};
+    arch20.M = M;
+    arch20.D = D;
+    arch20.R = R;
+    arch20.H = H;
+    arch20.C = C;
+    arch20.usedCoreNum = usedCoreNum;
+    arch20.mTile = mTile;
+    arch20.hTile = hTile;
+    arch20.kChunk = kChunk;
+    arch20.useCombine = useCombine;
+    arch20.hasGamma = hasGamma;
+    arch20.pathMode = pathMode;
+    arch20.reserved0 = 0u;
+    arch20.eps = eps;
+    std::memcpy(arch20.mmTiling, &rawMmTiling, sizeof(rawMmTiling));
+
+    std::memcpy(rawTilingData->GetData(), &arch20, sizeof(arch20));
+    rawTilingData->SetDataSize(sizeof(arch20));
+
+    const uint64_t userWs = usePathB
+        ? HcArch20Common::TotalPathBWorkspaceBytes(M, mTile, D, R, useCombine)
+        : HcArch20Common::TotalPathAWorkspaceBytes(usedCoreNum, mTile, D, R);
+    const uint64_t libWs = ascendcPlatform.GetLibApiWorkSpaceSize();
+    OP_CHECK_IF(libWs != HcArch20Common::HC20_RESERVED_WS_BYTES,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                       "DAV_2002 GetLibApiWorkSpaceSize (%llu) != RESERVED_WORKSPACE (2 MB).",
+                                       static_cast<unsigned long long>(libWs)),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(userWs > std::numeric_limits<size_t>::max() - libWs,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 workspace size overflow."),
+                return ge::GRAPH_FAILED);
+
+    context->SetBlockDim(usedCoreNum);
+    context->SetScheduleMode(1);
+    context->SetTilingKey(0);
+    context->GetWorkspaceSizes(1)[0] = static_cast<size_t>(libWs + userWs);
+    return ge::GRAPH_SUCCESS;
+}
+
 } // namespace
 
 bool XDtypeOk(ge::DataType dt)
@@ -156,6 +335,13 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
     const uint32_t H = D / C;
     const uint32_t R = static_cast<uint32_t>(wDownShapePtr->GetStorageShape().GetDim(0));
     const uint32_t M = static_cast<uint32_t>(B * S);
+    {
+        auto archPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+        if (archPlatform.GetCurNpuArch() == NpuArch::DAV_2002) {
+            return Tiling4TextGatedResidualDav2002(context, archPlatform, B, S, M, D, R, H, C,
+                                                  hasWGate, needBackward, *epsPtr);
+        }
+    }
     if (isDav2201) {
         if (epsPtr == nullptr || *epsPtr < 0.f || D == 0 || R == 0) {
             return ge::GRAPH_FAILED;

@@ -17,6 +17,7 @@
 #include "aclnn/aclnn_base.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/contiguous.h"
+#include "opdev/format_utils.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
@@ -120,6 +121,19 @@ bool IsDav2201()
 {
     return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2201;
 }
+
+bool IsDav2002()
+{
+    return GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2002;
+}
+
+bool IsNdFormatOrNull(const aclTensor* tensor)
+{
+    if (tensor == nullptr) {
+        return true;
+    }
+    return !op::IsPrivateFormat(tensor->GetStorageFormat()) && !op::IsPrivateFormat(tensor->GetViewFormat());
+}
 } // namespace
 
 #ifdef __cplusplus
@@ -165,6 +179,25 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
         if (gammaOptional != nullptr) {
             CHECK_COND(gammaOptional->GetDataType() == DataType::DT_FLOAT, ACLNN_ERR_PARAM_INVALID,
                        "gamma must be FLOAT32.");
+        }
+        if (IsDav2002()) {
+            CHECK_COND(xDtype == DataType::DT_FLOAT16, ACLNN_ERR_PARAM_INVALID,
+                       "Ascend310P (DAV_2002) only supports FLOAT16; BF16 is unsupported.");
+            CHECK_COND(!needBackward, ACLNN_ERR_PARAM_INVALID,
+                       "Ascend310P (DAV_2002) does not support need_backward=true.");
+            CHECK_COND(channels >= 2 && channels <= 10, ACLNN_ERR_PARAM_INVALID,
+                       "Ascend310P (DAV_2002) requires channels in [2, 10].");
+            const int64_t dDim = x->GetViewShape().GetDim(HC_FEATURE_DIM);
+            const int64_t hDim = dDim / channels;
+            const int64_t rDim = wDown->GetViewShape().GetDim(0);
+            CHECK_COND(hDim >= 16 && (hDim % 16 == 0), ACLNN_ERR_PARAM_INVALID,
+                       "Ascend310P (DAV_2002) requires H >= 16 and H % 16 == 0.");
+            CHECK_COND(rDim >= 16 && (rDim % 16 == 0), ACLNN_ERR_PARAM_INVALID,
+                       "Ascend310P (DAV_2002) requires R >= 16 and R % 16 == 0.");
+            CHECK_COND(IsNdFormatOrNull(x) && IsNdFormatOrNull(wDown) && IsNdFormatOrNull(wUp) &&
+                           IsNdFormatOrNull(mixed) && IsNdFormatOrNull(wGateOptional) &&
+                           IsNdFormatOrNull(gammaOptional) && IsNdFormatOrNull(injectOptional),
+                       ACLNN_ERR_PARAM_INVALID, "Ascend310P (DAV_2002) requires FORMAT_ND tensors.");
         }
     }
     if (x->GetViewShape().GetDim(0) == 0) {
@@ -232,6 +265,24 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
 aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnTextGatedResidual);
+    // dav-m200 (Ascend310P): the 8-core N-split path synchronises with the software SyncAll. Every core adds 1
+    // to its own flag and waits until the flags of all cores sum up to 8 * (own flag + 1), which is only a
+    // barrier when all flags start equal. A recycled workspace holds arbitrary data and unequal flags make cores
+    // hang or pass early (measured), so the 256 B flag area at userWs + 0 must be zero before each launch.
+    // ACLNN does not clear workspaces, hence this memset on the op's own stream (ACLGraph captures it with the
+    // kernel). `executor` is never dereferenced: on a repeat call it is the aclnn executor-cache wrapper.
+    static constexpr uint64_t kDav2002ReservedWs = 2ULL * 1024ULL * 1024ULL;   // GetUserWorkspace() offset
+    static constexpr uint64_t kDav2002BarrierBytes = 256ULL;                   // 8 cores * 32 B
+    if (IsDav2002() && workspace != nullptr && workspaceSize >= kDav2002ReservedWs + kDav2002BarrierBytes) {
+        const aclError clearRet = aclrtMemsetAsync(static_cast<uint8_t*>(workspace) + kDav2002ReservedWs,
+                                                   kDav2002BarrierBytes, 0, kDav2002BarrierBytes, stream);
+        if (clearRet != ACL_SUCCESS) {
+            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER,
+                                   "TextGatedResidual DAV_2002 workspace barrier clear failed, status=%d.",
+                                   static_cast<int32_t>(clearRet));
+            return ACLNN_ERR_INNER;
+        }
+    }
     const auto status = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (status != ACLNN_SUCCESS) {
         OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER, "TextGatedResidual launch failed, status=%d.", status);
