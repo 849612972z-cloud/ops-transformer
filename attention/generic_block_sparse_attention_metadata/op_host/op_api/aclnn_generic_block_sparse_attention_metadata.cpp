@@ -440,8 +440,16 @@ aclnnStatus CheckGbsaQuantType(int64_t quantType, bool isArch35, bool isArch20)
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus CheckGbsaSoftmaxPrecision(int64_t softmaxPrecision, int64_t quantType, int64_t maskType)
+aclnnStatus CheckGbsaSoftmaxPrecision(int64_t softmaxPrecision, int64_t quantType, int64_t maskType,
+                                      bool isArch20 = false)
 {
+    // DAV_2002 (310P) main op implements FP32 scores only; the producer must not
+    // accept softmaxPrecision=1 on this target (A2/A3/950 keep the generic rule).
+    if (isArch20 && softmaxPrecision != GBSA_SOFTMAX_PRECISION_HIGH) {
+        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                "Ascend310P (arch20) GBSA supports softmaxPrecision=0 only, but got %lld.", softmaxPrecision);
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     if (softmaxPrecision != GBSA_SOFTMAX_PRECISION_HIGH && softmaxPrecision != GBSA_SOFTMAX_PRECISION_MIXED) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "softmaxPrecision only supports %lld or %lld, but got %lld.",
                 GBSA_SOFTMAX_PRECISION_HIGH, GBSA_SOFTMAX_PRECISION_MIXED, softmaxPrecision);
@@ -480,7 +488,7 @@ aclnnStatus CheckGbsaPlatformAttrs(int64_t quantType, int64_t softmaxPrecision, 
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "A2/A3 INT8 full quantization requires FP32 Softmax.");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    return CheckGbsaSoftmaxPrecision(softmaxPrecision, quantType, maskType);
+    return CheckGbsaSoftmaxPrecision(softmaxPrecision, quantType, maskType, isArch20);
 }
 
 aclnnStatus CheckGbsaResidualBlockMode(int64_t residualBlockMode, bool arch35Residual, bool arch22 = false)

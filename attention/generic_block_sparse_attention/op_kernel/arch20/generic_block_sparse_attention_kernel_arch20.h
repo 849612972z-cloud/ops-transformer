@@ -318,8 +318,12 @@ private:
         const uint32_t explicitBegin = MinU32(rawBegin, explicitBlockCount);
         const uint32_t yBlockNum = CeilDivU32(visibleKvEnd, blockY);
         const uint32_t strideKVRow = kvHeads * embed;
-        const uint64_t pageStride =
+        // K and V may have different dim0 strides (e.g. a padded V cache); they must
+        // not share the K page stride.
+        const uint64_t kPageStride =
             tiling_.kStride0 != 0U ? tiling_.kStride0 : static_cast<uint64_t>(tiling_.blockSize) * strideKVRow;
+        const uint64_t vPageStride =
+            tiling_.vStride0 != 0U ? tiling_.vStride0 : static_cast<uint64_t>(tiling_.blockSize) * strideKVRow;
         const uint32_t pageTokensLog2 = Log2Const(tiling_.blockSize);
         auto gBatchBlockTable = gBlockTable_[static_cast<int64_t>(batchIdx) * tiling_.maxBlocksPerBatch];
         auto gExplicitIdx = gSparseBlockIdx_[sparseIdxBase + static_cast<int64_t>(explicitBegin)];
@@ -352,10 +356,10 @@ private:
                                    static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
                                                          tiling_.embeddingSize));
             cube_.GatherK(gKHead, gBatchBlockTable, gExplicitIdx, firstSlotRel, explicitInTile, 0U, blockY, strideKVRow,
-                          pageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, residualBlockId,
+                          kPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, residualBlockId,
                           residualRows);
             cube_.GatherV(gVHead, gBatchBlockTable, gExplicitIdx, firstSlotRel, explicitInTile, 0U, blockY, strideKVRow,
-                          pageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, residualBlockId,
+                          vPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, residualBlockId,
                           residualRows);
 
             cube_.QkRounds(sUb_);

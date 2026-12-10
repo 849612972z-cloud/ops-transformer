@@ -224,8 +224,11 @@ private:
 
         const uint32_t yBlockNum = CeilDivU32(kvSeqlen, blockY);
         const uint32_t strideKVRow = kvHeads * embed;
-        const uint64_t pageStride =
+        // K and V may have different dim0 strides; do not share the K page stride.
+        const uint64_t kPageStride =
             tiling_.kStride0 != 0U ? tiling_.kStride0 : static_cast<uint64_t>(tiling_.blockSize) * strideKVRow;
+        const uint64_t vPageStride =
+            tiling_.vStride0 != 0U ? tiling_.vStride0 : static_cast<uint64_t>(tiling_.blockSize) * strideKVRow;
         const uint32_t pageTokensLog2 = Log2Const(tiling_.blockSize);
         auto gBatchBlockTable = gBlockTable_[static_cast<int64_t>(batchIdx) * tiling_.maxBlocksPerBatch];
         const uint64_t pRelayOffset = static_cast<uint64_t>(AscendC::GetBlockIdx()) * P_TILE_ELEMS;
@@ -259,9 +262,9 @@ private:
                                        static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
                                                              tiling_.embeddingSize));
                 cube_.GatherK(gKHead, gBatchBlockTable, gTaskSparseBlockIdx, firstSlot, blocks, 0U, blockY, strideKVRow,
-                              pageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
+                              kPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
                 cube_.GatherV(gVHead, gBatchBlockTable, gTaskSparseBlockIdx, firstSlot, blocks, 0U, blockY, strideKVRow,
-                              pageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
+                              vPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
 
                 cube_.QkRounds(sUb_);
                 const uint64_t maskOffset = maskBase + static_cast<uint64_t>(tile) * KV_TILE_TOKENS;

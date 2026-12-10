@@ -61,7 +61,7 @@ public:
     // full 8192-float NZ mask image (38 KiB). Mode A never allocates it.
     __aicore__ inline void InitUnionBuffers(TPipe* pipe)
     {
-        pipe_->InitBuffer(unionWordBuf_, EXACT_MASK_COLUMNS * sizeof(int32_t));
+        pipe_->InitBuffer(unionWordBuf_, (EXACT_MASK_COLUMNS + 8U) * sizeof(int32_t));
         pipe_->InitBuffer(unionSlotBuf_, EXACT_MASK_COLUMNS * sizeof(float));
         pipe_->InitBuffer(unionNzBuf_, S_TILE_ELEMS * sizeof(float));
         unionWords_ = unionWordBuf_.Get<int32_t>();
@@ -222,7 +222,13 @@ private:
         // The per-slot predicate is therefore materialized with a bounded scalar
         // sweep: columnNum words x at most 2 slots per 16-row chunk. Stage 5 can
         // replace it once a vector bit-test path is proven on this target.
-        AscendC::DataCopy(unionWords_, maskGm, static_cast<int32_t>(columnNum));
+        // MTE bursts must be a multiple of 32 B: copy AlignUp(columnNum, 8) INT32
+        // words (8 words = 32 B) and consume only the first columnNum valid columns.
+        // The exactMask row capacity is 4104*4 = 16416 words, every list length is a
+        // multiple of 4 and each tile base is 512-word aligned, so the aligned copy
+        // never leaves the row (unionWordBuf_ reserves +8 words for the tail).
+        const uint32_t alignedColumns = RoundUpU32(columnNum, 8U);
+        AscendC::DataCopy(unionWords_, maskGm, static_cast<int32_t>(alignedColumns));
         GbsaArch20Sync::Mte2ToS();
         AscendC::Duplicate(unionNz_, 0.0F, static_cast<int32_t>(S_TILE_ELEMS));
         GbsaArch20Sync::StageBarrier();
