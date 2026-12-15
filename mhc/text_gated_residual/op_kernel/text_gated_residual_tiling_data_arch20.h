@@ -39,6 +39,8 @@ struct TextGatedResidualArch20TilingData {
     uint32_t useCombine = 0;
     uint32_t hasGamma = 0;
     uint32_t pathMode = 0;
+    // weightLayout ABI marker: 0 = standard ND weights (default), 1 = prepacked down/up
+    // (Ascend310P DAV_2002 exact Qwen4 geometry only; w_gate stays standard ND).
     uint32_t reserved0 = 0;
     float eps = 0.0f;
     alignas(8) uint8_t mmTiling[sizeof(AscendC::tiling::TCubeTiling)] = {};

@@ -65,6 +65,17 @@ public:
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
+    // Prepacked weight layout (weight_layout=1): the caller supplies each core's L1 b1 slice
+    // already in the exact NZ layout produced by StageWeightSliceToB1AtStreamed, so one
+    // contiguous GM->L1 DataCopy loads the whole slice. Host validates exact Qwen4 geometry
+    // (rCore=32, hCore=256, C=4, R=256, D=8192); count = 262144 halfs = 16384 32-byte blocks,
+    // within the dav-m200 DataCopy blockLen limit (65535).
+    __aicore__ inline void LoadPackedB(const AscendC::GlobalTensor<half>& src, uint64_t offset, uint32_t count)
+    {
+        AscendC::DataCopy(b1Local_, src[offset], count);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
     // Load an NZ [kActual/16, mPad, 16] slice of A from GM workspace into L1 a1Local_[0] (blocking).
     __aicore__ inline void LoadNzToA1(const AscendC::GlobalTensor<half>& wsNzGm, uint32_t k0, uint32_t mPad,
                                       uint32_t kActual)

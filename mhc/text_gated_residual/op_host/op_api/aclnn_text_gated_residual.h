@@ -57,6 +57,39 @@ ACLNN_API aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(
 ACLNN_API aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
                                              aclrtStream stream);
 
+/**
+ * @brief 计算TextGatedResidual所需的工作空间大小，并显式指定权重布局。
+ *
+ * weightLayout 布局约定（仅作用于 wDown / wUp；wGate 始终为标准 ND [C, D]）：
+ *   - 0：标准 ND 权重 [R, D] / [D, R]（默认，与 aclnnTextGatedResidual 完全等价）。
+ *   - 1：预排布权重块，仅支持 Ascend310P (DAV_2002) 精确 Qwen4 几何
+ *        C=4, H=2048, D=8192, R=256（8 核 Path B N-split，rCore=32, hCore=256,
+ *        hTile=128, kChunk=1024）。其余取值、平台或几何直接返回 ACLNN_ERR_PARAM_INVALID。
+ *
+ * 其余参数语义与 aclnnTextGatedResidualGetWorkspaceSize 相同。
+ *
+ * @param weightLayout [输入] 权重布局标记：0=标准 ND，1=预排布 down/up。
+ * @return 成功时返回ACLNN_SUCCESS。
+ */
+ACLNN_API aclnnStatus aclnnTextGatedResidualWithLayoutGetWorkspaceSize(
+    const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp, const aclTensor* wGateOptional,
+    const aclTensor* gammaOptional, int64_t channels, double eps, bool needBackward, int64_t weightLayout,
+    const aclTensor* mixed, const aclTensor* injectOptional, const aclTensor* invRmsOptional,
+    const aclTensor* downPreActOptional, const aclTensor* upPreActOptional, uint64_t* workspaceSize,
+    aclOpExecutor** executor);
+
+/**
+ * @brief 使用 aclnnTextGatedResidualWithLayoutGetWorkspaceSize 生成的执行器运行算子。
+ *
+ * @param workspace [输入] Device侧workspace地址；workspaceSize为0时可传入nullptr。
+ * @param workspaceSize [输入] 第一段接口返回的workspace大小，单位为字节。
+ * @param executor [输入] 第一段接口返回的op执行器。
+ * @param stream [输入] AscendCL Stream。
+ * @return ACLNN_SUCCESS或对应错误码。
+ */
+ACLNN_API aclnnStatus aclnnTextGatedResidualWithLayout(void* workspace, uint64_t workspaceSize,
+                                                       aclOpExecutor* executor, aclrtStream stream);
+
 #ifdef __cplusplus
 }
 #endif

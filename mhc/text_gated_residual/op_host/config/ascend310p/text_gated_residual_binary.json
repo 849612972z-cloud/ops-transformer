@@ -20,7 +20,8 @@
       "attrs": [
         {"name":"channels","dtype":"int64","value":4},
         {"name":"eps","dtype":"float","value":1e-6},
-        {"name":"need_backward","dtype":"bool","value":false}
+        {"name":"need_backward","dtype":"bool","value":false},
+        {"name":"weight_layout","dtype":"int64","value":0}
       ]
     }
   ]

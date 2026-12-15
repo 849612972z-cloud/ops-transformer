@@ -42,6 +42,15 @@ constexpr size_t INPUT_GAMMA = 4;
 constexpr size_t ATTR_CHANNELS = 0;
 constexpr size_t ATTR_EPS = 1;
 constexpr size_t ATTR_NEED_BACKWARD = 2;
+constexpr size_t ATTR_WEIGHT_LAYOUT = 3;
+constexpr int64_t HC_WEIGHT_LAYOUT_STANDARD = 0;
+constexpr int64_t HC_WEIGHT_LAYOUT_PACKED_DOWN_UP = 1;
+// Exact Qwen4 geometry for the prepacked down/up layout: C=4, H=2048, D=8192, R=256
+// with the 8-core Path B N-split (rCore=32, hCore=256, hTile=128, kChunk=1024).
+constexpr uint32_t HC_PACKED_C = 4u;
+constexpr uint32_t HC_PACKED_H = 2048u;
+constexpr uint32_t HC_PACKED_D = 8192u;
+constexpr uint32_t HC_PACKED_R = 256u;
 constexpr uint32_t M_TASK_LARGE = HC_MTASK_LARGE;
 constexpr uint32_t M_TASK_SMALL = HC_MTASK_SMALL;
 constexpr uint32_t L1_M_SMALL = HC_L1M_SMALL;
@@ -102,7 +111,8 @@ bool CheckedWorkspaceBytes(const HcForwardMulSumTilingData& t, bool isA2, bool f
 ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
                                                 platform_ascendc::PlatformAscendC& ascendcPlatform,
                                                 int64_t B, int64_t S, uint32_t M, uint32_t D, uint32_t R, uint32_t H,
-                                                uint32_t C, bool hasWGate, uint32_t needBackward, float eps)
+                                                uint32_t C, bool hasWGate, uint32_t needBackward, float eps,
+                                                int64_t weightLayout)
 {
     OP_CHECK_IF(needBackward != 0u,
                 OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 does not support need_backward=true."),
@@ -110,6 +120,11 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
     OP_CHECK_IF(C < 2u || C > 10u || H < 16u || (H % 16u != 0u) || R < 16u || (R % 16u != 0u),
                 OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
                                        "DAV_2002 requires 2<=C<=10, H>=16 (H%16==0), R>=16 (R%16==0)."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(weightLayout != HC_WEIGHT_LAYOUT_STANDARD && weightLayout != HC_WEIGHT_LAYOUT_PACKED_DOWN_UP,
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                       "weight_layout must be 0 (standard ND) or 1 (prepacked down/up), got %lld.",
+                                       static_cast<long long>(weightLayout)),
                 return ge::GRAPH_FAILED);
 
     const auto* xDesc = context->GetInputDesc(INPUT_X);
@@ -156,6 +171,27 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
     const uint32_t kChunk = HcArch20Common::HC20_K_CHUNK_MAX;
     const uint32_t useCombine = hasWGate ? 1u : 0u;
 
+    const uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
+    const uint32_t usedCoreNum =
+        (aicNum > 0u) ? std::min<uint32_t>(aicNum, HcArch20Common::HC20_MAX_CORES) : HcArch20Common::HC20_MAX_CORES;
+    if (weightLayout == HC_WEIGHT_LAYOUT_PACKED_DOWN_UP) {
+        OP_CHECK_IF(C != HC_PACKED_C || H != HC_PACKED_H || D != HC_PACKED_D || R != HC_PACKED_R,
+                    OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                           "weight_layout=1 requires exact Qwen4 geometry "
+                                           "C=4,H=2048,D=8192,R=256; got C=%u,H=%u,D=%u,R=%u.",
+                                           C, H, D, R),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(usedCoreNum != HcArch20Common::HC20_MAX_CORES,
+                    OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                           "weight_layout=1 requires %u AIC cores (Path B N-split); got %u.",
+                                           HcArch20Common::HC20_MAX_CORES, usedCoreNum),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(!HcArch20Common::IsPathBEligible(usedCoreNum, C, H, R),
+                    OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                           "weight_layout=1 requires the Path B N-split weight staging geometry."),
+                    return ge::GRAPH_FAILED);
+    }
+
     if (B == 0 || S == 0) {
         TextGatedResidualArch20TilingData emptyTiling{};
         emptyTiling.M = 0u;
@@ -170,6 +206,7 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
         emptyTiling.useCombine = useCombine;
         emptyTiling.hasGamma = hasGamma;
         emptyTiling.pathMode = HcArch20Common::HC20_PATH_A_MSPLIT;
+        emptyTiling.reserved0 = static_cast<uint32_t>(weightLayout);
         emptyTiling.eps = eps;
         std::memcpy(rawTilingData->GetData(), &emptyTiling, sizeof(emptyTiling));
         rawTilingData->SetDataSize(sizeof(emptyTiling));
@@ -180,12 +217,14 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
         return ge::GRAPH_SUCCESS;
     }
 
-    const uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
-    const uint32_t usedCoreNum =
-        (aicNum > 0u) ? std::min<uint32_t>(aicNum, HcArch20Common::HC20_MAX_CORES) : HcArch20Common::HC20_MAX_CORES;
     const bool usePathB = HcArch20Common::IsPathBEligible(usedCoreNum, C, H, R);
     const uint32_t pathMode = usePathB ? HcArch20Common::HC20_PATH_B_NSPLIT : HcArch20Common::HC20_PATH_A_MSPLIT;
     const uint32_t mTile = usePathB ? HcArch20Common::SelectPathBMTile(M) : HcArch20Common::HC20_M_TILE_PATH_A;
+    OP_CHECK_IF(weightLayout == HC_WEIGHT_LAYOUT_PACKED_DOWN_UP &&
+                    (pathMode != HcArch20Common::HC20_PATH_B_NSPLIT || hTile != 128u || kChunk != 1024u),
+                OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                       "weight_layout=1 requires Path B (hTile=128, kChunk=1024)."),
+                return ge::GRAPH_FAILED);
 
     matmul_tiling::MatmulApiTiling mm(ascendcPlatform);
     mm.SetAType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
@@ -246,7 +285,8 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
     arch20.useCombine = useCombine;
     arch20.hasGamma = hasGamma;
     arch20.pathMode = pathMode;
-    arch20.reserved0 = 0u;
+    // reserved0 carries the explicit weight-layout marker (0=standard ND, 1=prepacked down/up).
+    arch20.reserved0 = static_cast<uint32_t>(weightLayout);
     arch20.eps = eps;
     std::memcpy(arch20.mmTiling, &rawMmTiling, sizeof(rawMmTiling));
 
@@ -305,6 +345,15 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
     const bool hasWGate = context->GetOptionalInputShape(INPUT_W_GATE) != nullptr;
     const bool* needBackwardPtr = attrs->GetAttrPointer<bool>(ATTR_NEED_BACKWARD);
     const uint32_t needBackward = (needBackwardPtr != nullptr && *needBackwardPtr) ? 1u : 0u;
+    const int64_t* weightLayoutPtr =
+        (attrs->GetAttrNum() > ATTR_WEIGHT_LAYOUT) ? attrs->GetAttrPointer<int64_t>(ATTR_WEIGHT_LAYOUT) : nullptr;
+    const int64_t weightLayout = (weightLayoutPtr != nullptr) ? *weightLayoutPtr : HC_WEIGHT_LAYOUT_STANDARD;
+    if (weightLayout != HC_WEIGHT_LAYOUT_STANDARD && weightLayout != HC_WEIGHT_LAYOUT_PACKED_DOWN_UP) {
+        OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                               "weight_layout must be 0 (standard ND) or 1 (prepacked down/up), got %lld.",
+                               static_cast<long long>(weightLayout));
+        return ge::GRAPH_FAILED;
+    }
     if (channelsPtr == nullptr || *channelsPtr <= 0) {
         return ge::GRAPH_FAILED;
     }
@@ -339,7 +388,12 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
         auto archPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
         if (archPlatform.GetCurNpuArch() == NpuArch::DAV_2002) {
             return Tiling4TextGatedResidualDav2002(context, archPlatform, B, S, M, D, R, H, C,
-                                                  hasWGate, needBackward, *epsPtr);
+                                                  hasWGate, needBackward, *epsPtr, weightLayout);
+        }
+        if (weightLayout != HC_WEIGHT_LAYOUT_STANDARD) {
+            OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                   "weight_layout=1 is only supported on Ascend310P (DAV_2002).");
+            return ge::GRAPH_FAILED;
         }
     }
     if (isDav2201) {

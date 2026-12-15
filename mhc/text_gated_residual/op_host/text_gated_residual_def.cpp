@@ -75,6 +75,13 @@ public:
         this->Attr("channels").AttrType(REQUIRED).Int();
         this->Attr("eps").AttrType(OPTIONAL).Float(1e-6f);
         this->Attr("need_backward").AttrType(OPTIONAL).Bool(false);
+        // Explicit weight-layout ABI marker for w_down / w_up:
+        //   0 = standard ND weights (default; byte-identical to the legacy behavior)
+        //   1 = prepacked down/up blocks (w_gate stays standard ND [C, D]).
+        // Supported only on Ascend310P (DAV_2002) with the exact Qwen4 geometry
+        // C=4, H=2048, D=8192, R=256 (8-core Path B N-split, rCore=32,
+        // hCore=256, hTile=128, kChunk=1024).
+        this->Attr("weight_layout").AttrType(OPTIONAL).Int(0);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

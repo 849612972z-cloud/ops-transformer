@@ -24,7 +24,16 @@ const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, cons
                                                         const aclTensor* gammaOptional, int64_t channels, float eps,
                                                         bool needBackward, aclOpExecutor* executor)
 {
-    L0_DFX(TextGatedResidual, x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward);
+    return TextGatedResidual(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward, 0, executor);
+}
+
+const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, const aclTensor* wDown,
+                                                        const aclTensor* wUp, const aclTensor* wGateOptional,
+                                                        const aclTensor* gammaOptional, int64_t channels, float eps,
+                                                        bool needBackward, int64_t weightLayout,
+                                                        aclOpExecutor* executor)
+{
+    L0_DFX(TextGatedResidual, x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward, weightLayout);
     const auto dtype = x->GetDataType();
     constexpr auto format = Format::FORMAT_ND;
     auto mixed = executor->AllocTensor(dtype, format, format);
@@ -36,16 +45,16 @@ const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, cons
         OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "TextGatedResidual output allocation failed.");
         return {nullptr, nullptr, nullptr, nullptr, nullptr};
     }
-    auto ret =
-        INFER_SHAPE(TextGatedResidual, OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional),
-                    OP_OUTPUT(mixed, inject, invRms, downPreAct, upPreAct), OP_ATTR(channels, eps, needBackward));
+    auto ret = INFER_SHAPE(TextGatedResidual, OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional),
+                           OP_OUTPUT(mixed, inject, invRms, downPreAct, upPreAct),
+                           OP_ATTR(channels, eps, needBackward, weightLayout));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "TextGatedResidual InferShape failed.");
         return {nullptr, nullptr, nullptr, nullptr, nullptr};
     }
     ret = ADD_TO_LAUNCHER_LIST_AICORE(TextGatedResidual, OP_INPUT(x, wDown, wUp, wGateOptional, gammaOptional),
                                       OP_OUTPUT(mixed, inject, invRms, downPreAct, upPreAct),
-                                      OP_ATTR(channels, eps, needBackward));
+                                      OP_ATTR(channels, eps, needBackward, weightLayout));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "ADD_TO_LAUNCHER_LIST_AICORE TextGatedResidual failed.");
         return {nullptr, nullptr, nullptr, nullptr, nullptr};

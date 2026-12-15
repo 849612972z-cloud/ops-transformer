@@ -28,7 +28,7 @@ class TextGatedResidualOpBuilder(OpBuilder):
         return (
             "text_gated_residual(Tensor x, Tensor w_down, Tensor w_up, *, "
             "Tensor? w_gate=None, int channels=4, Tensor? gamma=None, "
-            "float eps=1e-6, bool need_backward=False) -> "
+            "float eps=1e-6, bool need_backward=False, int weight_layout=0) -> "
             "(Tensor, Tensor, Tensor, Tensor, Tensor)"
         )
 
@@ -43,12 +43,19 @@ class TextGatedResidualOpBuilder(OpBuilder):
             gamma=None,
             eps=1e-6,
             need_backward=False,
+            weight_layout=0,
         ):
             torch._check(x.dim() == 3)
             torch._check(channels > 0)
             bsz, seq, dim = x.shape
             torch._check(dim % channels == 0)
             torch._check(x.dtype == torch.float16 or x.dtype == torch.bfloat16)
+            torch._check(weight_layout in (0, 1))
+            if weight_layout == 1:
+                torch._check(channels == 4)
+                torch._check(dim == 8192)
+                torch._check(w_down.dim() == 2 and w_down.shape[0] == 256 and w_down.shape[1] == 8192)
+                torch._check(w_up.dim() == 2 and w_up.shape[0] == 8192 and w_up.shape[1] == 256)
             if gamma is not None:
                 torch._check(gamma.dim() == 1)
                 torch._check(gamma.numel() == dim)
@@ -85,10 +92,11 @@ def _text_gated_residual(
     gamma=None,
     eps=1e-6,
     need_backward=False,
+    weight_layout=0,
 ):
     op_module = text_gated_residual_op_builder.load()
     return op_module.text_gated_residual(
-        x, w_down, w_up, w_gate, channels, gamma, eps, need_backward
+        x, w_down, w_up, w_gate, channels, gamma, eps, need_backward, weight_layout
     )
 
 
@@ -100,25 +108,30 @@ def text_gated_residual(
     channels: int = 4,
     gamma: Optional[torch.Tensor] = None,
     eps: float = 1e-6,
+    weight_layout: int = 0,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
-    """Fused forward; automatically save private caches and bind first-order backward."""
+    """Fused forward; automatically save private caches and bind first-order backward.
+
+    ``weight_layout`` is the explicit weight-layout ABI marker for ``w_down``/``w_up``:
+    0 = standard ND (default), 1 = prepacked down/up (w_gate remains standard ND).
+    """
     needs_backward = torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad
         for tensor in (x, w_down, w_up, w_gate, gamma)
     )
     if needs_backward:
         mixed, inject = _TextGatedResidualFunction.apply(
-            x, w_down, w_up, w_gate, gamma, channels, eps
+            x, w_down, w_up, w_gate, gamma, channels, eps, weight_layout
         )
     else:
         mixed, inject, _, _, _ = _run_text_gated_residual(
-            x, w_down, w_up, w_gate, gamma, channels, eps, False
+            x, w_down, w_up, w_gate, gamma, channels, eps, False, weight_layout
         )
     return mixed if w_gate is None else (mixed, inject)
 
 
 def _run_text_gated_residual(
-    x, w_down, w_up, w_gate, gamma, channels, eps, need_backward
+    x, w_down, w_up, w_gate, gamma, channels, eps, need_backward, weight_layout=0
 ):
     return torch.ops.cann_ops_transformer.text_gated_residual(
         x,
@@ -129,15 +142,16 @@ def _run_text_gated_residual(
         gamma=gamma,
         eps=eps,
         need_backward=need_backward,
+        weight_layout=weight_layout,
     )
 
 
 class _TextGatedResidualFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w_down, w_up, w_gate, gamma, channels, eps):
+    def forward(ctx, x, w_down, w_up, w_gate, gamma, channels, eps, weight_layout=0):
         use_combine = w_gate is not None
         mixed, inject, inv_rms, down_pre_act, up_pre_act = _run_text_gated_residual(
-            x, w_down, w_up, w_gate, gamma, channels, eps, True
+            x, w_down, w_up, w_gate, gamma, channels, eps, True, weight_layout
         )
         if not use_combine:
             inject = None
@@ -175,7 +189,7 @@ class _TextGatedResidualFunction(torch.autograd.Function):
             g if g is not None and t is not None and needed else None
             for g, t, needed in zip(grads, inputs, ctx.needs_input_grad[:5])
         )
-        return (*grads, None, None)
+        return (*grads, None, None, None)
 
 
 @torch.library.custom_op(

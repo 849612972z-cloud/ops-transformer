@@ -31,6 +31,14 @@ constexpr int64_t HC_WEIGHT_RANK = 2;
 constexpr int64_t HC_FEATURE_DIM = 2;
 constexpr int64_t HC_INPUT_ELEMENT_BYTES = sizeof(uint16_t);
 constexpr int64_t HC_ACCUMULATOR_BYTES = sizeof(float);
+constexpr int64_t HC_WEIGHT_LAYOUT_STANDARD = 0;
+constexpr int64_t HC_WEIGHT_LAYOUT_PACKED_DOWN_UP = 1;
+// Exact Qwen4 geometry for prepacked down/up weights (8-core Path B N-split).
+constexpr int64_t HC_PACKED_C = 4;
+constexpr int64_t HC_PACKED_H = 2048;
+constexpr int64_t HC_PACKED_D = 8192;
+constexpr int64_t HC_PACKED_R = 256;
+constexpr uint32_t HC_PACKED_CORES = 8U;
 } // namespace
 
 using namespace op;
@@ -134,24 +142,17 @@ bool IsNdFormatOrNull(const aclTensor* tensor)
     }
     return !op::IsPrivateFormat(tensor->GetStorageFormat()) && !op::IsPrivateFormat(tensor->GetViewFormat());
 }
-} // namespace
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp,
-                                                   const aclTensor* wGateOptional, const aclTensor* gammaOptional,
-                                                   int64_t channels, double eps, bool needBackward,
-                                                   const aclTensor* mixed, const aclTensor* injectOptional,
-                                                   const aclTensor* invRmsOptional, const aclTensor* downPreActOptional,
-                                                   const aclTensor* upPreActOptional, uint64_t* workspaceSize,
-                                                   aclOpExecutor** executor)
+aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
+    const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp, const aclTensor* wGateOptional,
+    const aclTensor* gammaOptional, int64_t channels, double eps, bool needBackward, int64_t weightLayout,
+    const aclTensor* mixed, const aclTensor* injectOptional, const aclTensor* invRmsOptional,
+    const aclTensor* downPreActOptional, const aclTensor* upPreActOptional, uint64_t* workspaceSize,
+    aclOpExecutor** executor)
 {
     const bool useCombine = wGateOptional != nullptr;
-    L2_DFX_PHASE_1(aclnnTextGatedResidual,
-                   DFX_IN(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward),
-                   DFX_OUT(mixed, injectOptional, invRmsOptional, downPreActOptional, upPreActOptional));
+    CHECK_COND(weightLayout == HC_WEIGHT_LAYOUT_STANDARD || weightLayout == HC_WEIGHT_LAYOUT_PACKED_DOWN_UP,
+               ACLNN_ERR_PARAM_INVALID, "weight_layout must be 0 (standard ND) or 1 (prepacked down/up).");
     const aclnnStatus paramStatus = CheckParams(x, wDown, wUp, mixed, wGateOptional, useCombine, channels, needBackward,
                                                 invRmsOptional, downPreActOptional, upPreActOptional);
     if (paramStatus != ACLNN_SUCCESS) {
@@ -200,6 +201,21 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
                        ACLNN_ERR_PARAM_INVALID, "Ascend310P (DAV_2002) requires FORMAT_ND tensors.");
         }
     }
+    if (weightLayout == HC_WEIGHT_LAYOUT_PACKED_DOWN_UP) {
+        // Explicit layout-marker rejection. The prepacked down/up layout is only valid for the
+        // Ascend310P 8-core Path B N-split Qwen4 geometry; w_gate must stay standard ND [C, D]
+        // (its shape/dtype is already validated above and is never packed by this ABI).
+        CHECK_COND(IsDav2002(), ACLNN_ERR_PARAM_INVALID,
+                   "weight_layout=1 is only supported on Ascend310P (DAV_2002).");
+        const int64_t dDim = x->GetViewShape().GetDim(HC_FEATURE_DIM);
+        const int64_t hDim = dDim / channels;
+        const int64_t rDim = wDown->GetViewShape().GetDim(0);
+        CHECK_COND(channels == HC_PACKED_C && hDim == HC_PACKED_H && dDim == HC_PACKED_D && rDim == HC_PACKED_R,
+                   ACLNN_ERR_PARAM_INVALID,
+                   "weight_layout=1 requires exact Qwen4 geometry C=4,H=2048,D=8192,R=256.");
+        CHECK_COND(GetCurrentPlatformInfo().GetCubeCoreNum() == HC_PACKED_CORES, ACLNN_ERR_PARAM_INVALID,
+                   "weight_layout=1 requires 8 AIC cores (Path B N-split).");
+    }
     if (x->GetViewShape().GetDim(0) == 0) {
         auto uniqueExecutor = CREATE_EXECUTOR();
         CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
@@ -245,7 +261,7 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
     }
 
     auto outputs = l0op::TextGatedResidual(xCont, wDownCont, wUpCont, wGateCont, gammaCont, channels,
-                                           static_cast<float>(eps), needBackward, executorPtr);
+                                           static_cast<float>(eps), needBackward, weightLayout, executorPtr);
     CHECK_RET(outputs[0] != nullptr, ACLNN_ERR_INNER_NULLPTR);
     CHECK_RET(l0op::ViewCopy(outputs[0], mixed, executorPtr) != nullptr, ACLNN_ERR_INNER_NULLPTR);
     if (useCombine) {
@@ -262,9 +278,9 @@ aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const acl
     return ACLNN_SUCCESS;
 }
 
-aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
+aclnnStatus RunTextGatedResidualKernel(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
+                                       aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnTextGatedResidual);
     // dav-m200 (Ascend310P): the 8-core N-split path synchronises with the software SyncAll. Every core adds 1
     // to its own flag and waits until the flags of all cores sum up to 8 * (own flag + 1), which is only a
     // barrier when all flags start equal. A recycled workspace holds arbitrary data and unequal flags make cores
@@ -289,6 +305,56 @@ aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclO
         return ACLNN_ERR_INNER;
     }
     return ACLNN_SUCCESS;
+}
+} // namespace
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+aclnnStatus aclnnTextGatedResidualGetWorkspaceSize(const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp,
+                                                   const aclTensor* wGateOptional, const aclTensor* gammaOptional,
+                                                   int64_t channels, double eps, bool needBackward,
+                                                   const aclTensor* mixed, const aclTensor* injectOptional,
+                                                   const aclTensor* invRmsOptional, const aclTensor* downPreActOptional,
+                                                   const aclTensor* upPreActOptional, uint64_t* workspaceSize,
+                                                   aclOpExecutor** executor)
+{
+    L2_DFX_PHASE_1(aclnnTextGatedResidual,
+                   DFX_IN(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward),
+                   DFX_OUT(mixed, injectOptional, invRmsOptional, downPreActOptional, upPreActOptional));
+    return TextGatedResidualGetWorkspaceSizeImpl(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps,
+                                                 needBackward, HC_WEIGHT_LAYOUT_STANDARD, mixed, injectOptional,
+                                                 invRmsOptional, downPreActOptional, upPreActOptional, workspaceSize,
+                                                 executor);
+}
+
+aclnnStatus aclnnTextGatedResidualWithLayoutGetWorkspaceSize(
+    const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp, const aclTensor* wGateOptional,
+    const aclTensor* gammaOptional, int64_t channels, double eps, bool needBackward, int64_t weightLayout,
+    const aclTensor* mixed, const aclTensor* injectOptional, const aclTensor* invRmsOptional,
+    const aclTensor* downPreActOptional, const aclTensor* upPreActOptional, uint64_t* workspaceSize,
+    aclOpExecutor** executor)
+{
+    L2_DFX_PHASE_1(aclnnTextGatedResidualWithLayout,
+                   DFX_IN(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps, needBackward, weightLayout),
+                   DFX_OUT(mixed, injectOptional, invRmsOptional, downPreActOptional, upPreActOptional));
+    return TextGatedResidualGetWorkspaceSizeImpl(x, wDown, wUp, wGateOptional, gammaOptional, channels, eps,
+                                                 needBackward, weightLayout, mixed, injectOptional, invRmsOptional,
+                                                 downPreActOptional, upPreActOptional, workspaceSize, executor);
+}
+
+aclnnStatus aclnnTextGatedResidual(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor, aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnTextGatedResidual);
+    return RunTextGatedResidualKernel(workspace, workspaceSize, executor, stream);
+}
+
+aclnnStatus aclnnTextGatedResidualWithLayout(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
+                                             aclrtStream stream)
+{
+    L2_DFX_PHASE_2(aclnnTextGatedResidualWithLayout);
+    return RunTextGatedResidualKernel(workspace, workspaceSize, executor, stream);
 }
 
 #ifdef __cplusplus

@@ -180,6 +180,7 @@ private:
         const uint32_t hTile = tiling_->hTile;
         const uint32_t mPad = 16U;
         const float invC = 1.0f / static_cast<float>(static_cast<int32_t>(C));
+        const bool packedLayout = (tiling_->reserved0 == 1u);
 
         // Persistent UB buffer holding full row-major xNorm[M, D] (<= 64 KB) across V0, Phase 1, and Phase 2.
         AscendC::LocalTensor<half> xNormAllUb = arenaF_[0].ReinterpretCast<half>();
@@ -220,7 +221,11 @@ private:
             cube_.ZeroA1(bStageUb, 2U * mPad * kChunk);
 
             // Stream core's ENTIRE w_down slice [rStart..+rCore, 0..D] into L1 b1Local_ with 1 single event pair!
-            {
+            if (packedLayout) {
+                // weight_layout=1: the caller's prepacked down block for this core is already in NZ layout.
+                cube_.LoadPackedB(wDownGm_, static_cast<uint64_t>(rStart_) * D,
+                                  static_cast<uint32_t>(rCore_) * D);
+            } else {
                 const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
                                                     pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
                 const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
@@ -346,7 +351,11 @@ private:
             AscendC::LocalTensor<half> out16Ub = arenaF_[34816].ReinterpretCast<half>();
 
             // Stream core's ENTIRE w_up slice into L1 b1Local_ with 1 single cross-tile ping-pong event pair!
-            {
+            if (packedLayout) {
+                // weight_layout=1: the caller's prepacked up block for this core is already in NZ layout.
+                cube_.LoadPackedB(wUpGm_, static_cast<uint64_t>(hStart_) * C * R,
+                                  static_cast<uint32_t>(C) * hCore_ * R);
+            } else {
                 const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
                                                     pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
                 const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
@@ -406,6 +415,7 @@ private:
         const uint32_t kChunk = tiling_->kChunk;
         const float invC = 1.0f / static_cast<float>(static_cast<int32_t>(C));
         const uint32_t numKChunks = (D + kChunk - 1U) / kChunk;
+        const bool packedLayout = (tiling_->reserved0 == 1u);
 
         const bool g3FusedOneChunk =
             (tiling_->useCombine != 0U) && (coreId_ < numKChunks) &&
@@ -441,7 +451,10 @@ private:
                     arenaF_[25600].ReinterpretCast<half>(), arenaF_[29696].ReinterpretCast<half>()};
 
                 // Stage core's ENTIRE w_down slice [rStart..+rCore, 0..D] into L1 b1Local_ ONCE (cross-tile ping-pong).
-                {
+                if (packedLayout) {
+                    cube_.LoadPackedB(wDownGm_, static_cast<uint64_t>(rStart_) * D,
+                                      static_cast<uint32_t>(rCore_) * D);
+                } else {
                     const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
                                                         pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
                     const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
@@ -648,7 +661,10 @@ private:
                 AscendC::LocalTensor<half> bStageUb = arenaF_[0].ReinterpretCast<half>();
 
                 // Stage core's ENTIRE w_up slice [ch*H + hStart..+hCore, 0..R] into L1 b1Local_ ONCE (cross-tile ping-pong).
-                {
+                if (packedLayout) {
+                    cube_.LoadPackedB(wUpGm_, static_cast<uint64_t>(hStart_) * C * R,
+                                      static_cast<uint32_t>(C) * hCore_ * R);
+                } else {
                     const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
                                                         pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
                     const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),

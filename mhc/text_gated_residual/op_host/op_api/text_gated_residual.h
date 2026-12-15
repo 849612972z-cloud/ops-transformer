@@ -18,6 +18,12 @@ const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, cons
                                                         const aclTensor* wUp, const aclTensor* wGateOptional,
                                                         const aclTensor* gammaOptional, int64_t channels, float eps,
                                                         bool needBackward, aclOpExecutor* executor);
+
+const std::array<const aclTensor*, 5> TextGatedResidual(const aclTensor* x, const aclTensor* wDown,
+                                                        const aclTensor* wUp, const aclTensor* wGateOptional,
+                                                        const aclTensor* gammaOptional, int64_t channels, float eps,
+                                                        bool needBackward, int64_t weightLayout,
+                                                        aclOpExecutor* executor);
 } // namespace l0op
 
 #endif

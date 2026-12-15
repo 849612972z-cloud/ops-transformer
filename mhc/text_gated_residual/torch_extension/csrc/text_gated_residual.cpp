@@ -43,7 +43,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, OptionalTensor, OptionalTensor> T
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> text_gated_residual(
     const at::Tensor& x, const at::Tensor& w_down, const at::Tensor& w_up, const c10::optional<at::Tensor>& w_gate,
-    int64_t channels, const c10::optional<at::Tensor>& gamma, double eps, bool need_backward)
+    int64_t channels, const c10::optional<at::Tensor>& gamma, double eps, bool need_backward,
+    int64_t weight_layout)
 {
     constexpr int64_t RANK_THREE = 3;
     TORCH_CHECK(x.dim() == RANK_THREE, "x must be rank-3 [B,S,D], got ", x.dim());
@@ -88,14 +89,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> text_gate
         down_opt = down_pre_act_t;
         up_opt = up_pre_act_t;
     }
-    ACLNN_CMD(aclnnTextGatedResidual, x, w_down, w_up, w_gate, gamma, channels, eps, need_backward, mixed, inject_opt,
-              inv_opt, down_opt, up_opt);
+    if (weight_layout == 0) {
+        ACLNN_CMD(aclnnTextGatedResidual, x, w_down, w_up, w_gate, gamma, channels, eps, need_backward, mixed,
+                  inject_opt, inv_opt, down_opt, up_opt);
+    } else {
+        ACLNN_CMD(aclnnTextGatedResidualWithLayout, x, w_down, w_up, w_gate, gamma, channels, eps, need_backward,
+                  weight_layout, mixed, inject_opt, inv_opt, down_opt, up_opt);
+    }
     return std::make_tuple(mixed, inject, inv_rms_t, down_pre_act_t, up_pre_act_t);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("_text_gated_residual_backward", &TextGatedResidualBackward, "TextGatedResidual backward");
-    m.def("text_gated_residual", &text_gated_residual, "text_gated_residual");
+    m.def("text_gated_residual", &text_gated_residual, "text_gated_residual",
+          py::arg("x"), py::arg("w_down"), py::arg("w_up"), py::arg("w_gate"), py::arg("channels"),
+          py::arg("gamma"), py::arg("eps"), py::arg("need_backward"), py::arg("weight_layout") = 0);
 }
 } // namespace op_api
