@@ -84,9 +84,12 @@ public:
         // Per-half / per-segment Finish() re-Init'ed the Matmul and left an
         // unconsumed HardEvent token that hung the next kernel on this core.
         cube_.Finish();
-        // Every core reaches this point, including cores with no task and no LD range.
+        // All cores derive this decision from the same validated descriptors.
+        // Full and direct tiles write final rows. Only partial tiles exchange GM data.
         PipeBarrier<PIPE_ALL>();
-        SyncAll(barrierGm_, syncUb_, coreNum_);
+        if (hasPartialTiles_) {
+            SyncAll(barrierGm_, syncUb_, coreNum_);
+        }
         PipeBarrier<PIPE_ALL>();
         RunDeterministicLD();
     }
@@ -205,7 +208,11 @@ private:
         Require(headerUb_.GetValue(LI20H_NPU_ARCH) == LI20FIX2_NPU_ARCH);
         Require(headerUb_.GetValue(LI20H_CORE_NUM) == coreNum_);
         Require(headerUb_.GetValue(LI20H_BATCH_SIZE) == batchSize_);
-        Require(headerUb_.GetValue(LI20H_TOTAL_QUERY) == totalQuery_);
+        // tiling->s1Size is the static query/weights/output row capacity (q.shape[0]),
+        // which may exceed the live token count cu_q[B] when trailing requests have
+        // q_len=0 (graph padding bucket). Every tile row is bounded by cu_q[B].
+        Require(headerUb_.GetValue(LI20H_TOTAL_QUERY) >= 1U &&
+                headerUb_.GetValue(LI20H_TOTAL_QUERY) <= totalQuery_);
         Require(headerUb_.GetValue(LI20H_QTILE_COUNT) <= LI20FIX2_MAX_QTILES);
         Require(headerUb_.GetValue(LI20H_CORE_OFFSET) == Li20Fix2CoreOffset());
         Require(headerUb_.GetValue(LI20H_BATCH_OFFSET) == Li20Fix2BatchOffset(coreNum_));
@@ -231,7 +238,8 @@ private:
         }
         const uint32_t expectedHash = ComputeScheduleHashUb();
         Require(headerUb_.GetValue(LI20H_SCHEDULE_HASH) == expectedHash);
-        Require(cuQUb_.GetValue(0) == 0U && cuQUb_.GetValue(batchSize_) == totalQuery_);
+        Require(cuQUb_.GetValue(0) == 0U &&
+                cuQUb_.GetValue(batchSize_) == headerUb_.GetValue(LI20H_TOTAL_QUERY));
         for (uint32_t b = 0; b < batchSize_; ++b) {
             Require(cuQUb_.GetValue(b) <= cuQUb_.GetValue(b + 1U));
             Require(seqKUb_.GetValue(b) <= LI20FIX2_MAX_COMPRESSED_GROUPS);
@@ -258,6 +266,8 @@ private:
             Require(batch.word[LI20B_ORIGINAL_L] <= 65537U);
             Require(batch.word[LI20B_GLOBAL_ROW_BEGIN] == cuQUb_.GetValue(b));
             Require(batch.word[LI20B_QTILE_BEGIN] == qCursor);
+            const uint32_t tileCount = headerUb_.GetValue(LI20H_QTILE_COUNT);
+            Require(qCursor <= tileCount && batch.word[LI20B_QTILE_COUNT] <= tileCount - qCursor);
             Require(batch.word[LI20B_FLAGS] == 0U);
             if (qLen == 0U) {
                 Require(batch.word[LI20B_QTILE_COUNT] == 0U);
@@ -286,6 +296,7 @@ private:
                     ++smallCount;
                     smallTasks += tasks;
                     Require(Li20Fix2QDirect(tile.word1) == (tasks == 1U));
+                    hasPartialTiles_ = hasPartialTiles_ || tasks > 1U;
                     Require(Li20Fix2QFirstCore(tile.word1) <= Li20Fix2QLastCore(tile.word1));
                 }
             }
@@ -684,6 +695,7 @@ private:
     uint32_t physicalBlockNum_ = 0;
     uint32_t smallCursorQ_ = 0;
     uint32_t smallCursorPrefix_ = 0;
+    bool hasPartialTiles_ = false;
     LIV2TilingData* tiling_ = nullptr;
 
     GlobalTensor<half> queryGm_;

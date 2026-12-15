@@ -1138,8 +1138,8 @@ ge::graphStatus LIV2InfoParser::ValidateInputShapesMatch()
     }
     platform_ascendc::PlatformAscendC metadataPlatform(platformInfo_);
     const int64_t metadataSize = npuArch_ == NpuArch::DAV_2002 ?
-        static_cast<int64_t>(Li20Fix2AlignedWords(metadataPlatform.CalcTschBlockDim(
-            metadataPlatform.GetCoreNumAiv(), metadataPlatform.GetCoreNumAic(), metadataPlatform.GetCoreNumAiv()))) :
+        static_cast<int64_t>(Li20Fix2AlignedWords(
+            std::max(metadataPlatform.GetCoreNumAic(), metadataPlatform.GetCoreNumAiv()))) :
         static_cast<int64_t>(GetLiV2MetadataSize(metadataPlatform.GetCoreNumAic(), metadataPlatform.GetCoreNumAiv()));
     // -----------------------check metadata-------------------
     OP_CHECK_IF(
@@ -1354,7 +1354,12 @@ ge::graphStatus LightningIndexerV2Tiling::DoTiling(LIV2TilingInfo* tilingInfo)
     const bool cubeFillVectorFastArch22 = LiV2CanUseFastMetadataArch22(context_, *tilingInfo);
     const bool fastCandidate = cubeFillVectorFastArch22 || LiV2CanUseFastMetadata(context_, *tilingInfo);
     const bool isArch20 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2002;
-    uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
+    uint32_t blockDim = isArch20 ? std::max(aicNum, aivNum)
+                                 : ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
+    // arch20 metadata uses max(cube, vector) as its fuse-grid contract. Keep
+    // the main launch on the same contract instead of the deprecated
+    // CalcTschBlockDim path, which can return the smaller count on other CANN
+    // releases and make valid metadata fail the device-side C consistency check.
     context_->SetBlockDim(blockDim);
 
     // -------------set workspacesize-----------------

@@ -12,6 +12,10 @@
 
 #include "kernel_operator.h"
 
+#if defined(ASCENDC_CPU_DEBUG)
+#include <cstdlib>
+#endif
+
 namespace LIV2Arch20 {
 using namespace AscendC;
 
@@ -22,10 +26,13 @@ constexpr uint32_t COPY_U32_PER_BLOCK = COPY_BLOCK_BYTES / sizeof(uint32_t);
 // descriptor/weight row and is capped at seven elements by construction.
 __aicore__ inline void LiV2Fatal()
 {
-    PipeBarrier<PIPE_ALL>();
-    for (;;) {
-        __asm__ volatile("" ::: "memory");
-    }
+#if defined(ASCENDC_CPU_DEBUG)
+    std::abort();
+#else
+    // Report a device task failure so peers at SyncAll can be torn down by
+    // the runtime. Returning from just this core would strand those peers.
+    trap();
+#endif
 }
 
 __aicore__ inline void CopyU32WithTail(const LocalTensor<uint32_t>& dst, const GlobalTensor<uint32_t>& src,
