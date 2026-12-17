@@ -39,11 +39,11 @@ public:
         maxBlockNumPerBatch_ = maxBlockNumPerBatch;
         keyPageStride_ = keyStride0 == 0U ? blockSize * 128U : keyStride0;
         pipe_->InitBuffer(queryL1Buf_, 128U * 128U * sizeof(half));
-        pipe_->InitBuffer(keyL1Buf_, 128U * 128U * sizeof(half));
-        pipe_->InitBuffer(nd2nzTmpBuf_, 8192U);
+        // Stage-6 Round 3: up to 512 K groups per cube (512 * 128 fp16 NZ = 128 KiB
+        // in B1; total explicit L1 = 32 KiB A1 + 128 KiB B1 << 1 MiB).
+        pipe_->InitBuffer(keyL1Buf_, 512U * 128U * sizeof(half));
         queryL1_ = queryL1Buf_.Get<half>();
         keyL1_ = keyL1Buf_.Get<half>();
-        (void)nd2nzTmpBuf_.Get<uint8_t>();
     }
 
     __aicore__ inline void StageQuery(uint32_t globalRowStart, uint32_t qRows)
@@ -60,9 +60,15 @@ public:
         const uint32_t mAligned = (m + 15U) / 16U * 16U;
         qRows_ = qRows;
         const uint64_t queryOffset = static_cast<uint64_t>(globalRowStart) * 4U * 128U;
-        DataCopy(queryL1_, queryGm_[queryOffset],
-                 Nd2NzParams{1U, static_cast<uint16_t>(m), 128U, 0U, 128U,
-                             static_cast<uint16_t>(mAligned), 1U, 0U});
+        // Stage-6 Round 3: plain GM->L1 DMA (copy_gm_to_cbuf) per 16-wide K
+        // fractal into [8][mAligned][16] NZ, replacing 310P's software-emulated
+        // Nd2Nz (GM->UB 8KiB -> TransND2NZ -> UB->L1 with per-chunk syncs).
+        // Each Q row is 128 contiguous halfs (8 x 32B blocks) in GM and 16
+        // contiguous halfs (1 block) per fractal in L1.
+        for (uint32_t j = 0; j < 8U; ++j) {
+            DataCopy(queryL1_[j * mAligned * 16U], queryGm_[queryOffset + j * 16U],
+                     DataCopyParams{static_cast<uint16_t>(m), 1U, 7U, 0U});
+        }
         SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
     }
@@ -86,20 +92,26 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 
+    // Largest N chunk (groups) whose live NZ fp32 C tile fits the 64 KiB
+    // ARENA_C_OFFSET window (0..64 KiB): ceil(qRows/4) row-blocks x (N/16) x 256
+    // floats <= 16384 floats. <=2 row-blocks allow 512 groups (<=64 KiB);
+    // 3..4 row-blocks use 256 groups (<=64 KiB).
+    __aicore__ inline uint32_t ChunkGroups(uint32_t qRows) const
+    {
+        return ((qRows + 3U) / 4U) <= 2U ? 512U : 256U;
+    }
+
     __aicore__ inline void ComputeCube(const LocalTensor<int32_t>& pageTable,
                                        uint32_t groupStart, uint32_t validGroups,
                                        const LocalTensor<float>& cUb)
     {
-        // The op is compiled with --cce-auto-sync=off: the compiler does not
-        // insert cross-pipe dependencies. Drain the previous cube's V reads of
-        // cUb (and every other pipe) before this cube's K staging and C write
-        // reuse the L1/L0C/UB regions; otherwise cubes 1..3 produce zero C.
+        // --cce-auto-sync=off: drain the previous cube's V reads of cUb and
+        // MTE1 reads of keyL1_ before this cube's MTE2 K staging and FIX C write
+        // reuse L1/L0C/UB.
         PipeBarrier<PIPE_ALL>();
-        // D-30 fix 3: the Matmul consumes ONE [N=tileN, D=128] NZ tile. With
-        // blockSize != 128 a cube spans multiple pages; every chunk must be
-        // placed inside that single NZ tile (dst offset loaded/16*256 elements,
-        // dstNzC0Stride = tile N-aligned height in C0_SIZE=16-half units), not
-        // staged as an independent NZ block per chunk.
+        // Assemble the single [tileN, 128] NZ operand in L1 from paged K via
+        // plain GM->L1 DMA per 16-wide fractal and page segment (8 DMAs per
+        // 128-row page instead of 4 rounds of software Nd2Nz UB bounce/syncs).
         const uint32_t tileN = (validGroups + 15U) / 16U * 16U;
         uint32_t loaded = 0;
         while (loaded < validGroups) {
@@ -118,28 +130,51 @@ public:
             chunk = chunk < pageRemaining ? chunk : pageRemaining;
             const uint64_t keyOffset =
                 static_cast<uint64_t>(physicalPage) * keyPageStride_ + static_cast<uint64_t>(pageOffset) * 128U;
-            // [group,D] is staged into the single NZ operand; SetTensorB(true)
-            // below performs the Q * K^T interpretation. dstNzC0Stride = tileN.
-            DataCopy(keyL1_[loaded * 16U], keyGm_[keyOffset],
-                     Nd2NzParams{1U, static_cast<uint16_t>(chunk), 128U, 0U, 128U,
-                                 static_cast<uint16_t>(tileN), 1U, 0U});
+            for (uint32_t j = 0; j < 8U; ++j) {
+                DataCopy(keyL1_[(j * tileN + loaded) * 16U], keyGm_[keyOffset + j * 16U],
+                         DataCopyParams{static_cast<uint16_t>(chunk), 1U, 7U, 0U});
+            }
             loaded += chunk;
         }
         SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
         WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
 
-        mm_.SetOrgShape(128, 128, 128, 128);
+        mm_.SetOrgShape(128, static_cast<int32_t>(tileN), 128);
         mm_.SetTail(qRows_ * 4U, validGroups, 128U);
         mm_.SetTensorA(queryL1_, false);
         mm_.SetTensorB(keyL1_, true);
-        mm_.Iterate();
-        mm_.GetTensorC<true>(cUb, 0, true);
+        const uint32_t mBlocks = (qRows_ + 3U) / 4U;
+        const uint32_t liveFloats = mBlocks * (tileN / 16U) * 256U;
+        // Stage-6 Round 3/6: SetTensorA/B + SetOrgShape/SetTail once per chunk,
+        // then drain all ceil(validGroups/baseN) N-tiles (baseN=256 from host
+        // MatmulApiTiling) via Iterate()+GetTensorC() pairs. Each GetTensorC
+        // waits for that tile's L0C->UB drain, so keyL1_ is never overwritten
+        // while the cube still reads it (unlike un-End'ed IterateAll), and the
+        // D-30 single End() in Process() is preserved. With baseN=256 each
+        // chunk needs half as many drains as the previous baseN=128 tiling
+        // (512 groups: 4 -> 2 tiles; 256 groups: 2 -> 1 tile). The per-tile NZ
+        // layout is [nBlock=baseN/16][mBlocks][16][16] and consecutive tiles
+        // stay contiguous at offset n*mBlocks*(baseN/16)*256 floats, preserving
+        // the nBlock-major layout ConsumeScoreRow reads at stride mBlocks*256.
+        const uint32_t nTiles = (validGroups + kCubeBaseN - 1U) / kCubeBaseN;
+        const uint32_t tileFloats = mBlocks * kCubeBaseNBlocks * 256U;
+        for (uint32_t n = 0; n < nTiles; ++n) {
+            mm_.Iterate();
+            mm_.GetTensorC<true>(cUb[n * tileFloats], 0, true);
+        }
+        // dav-m200 lacks a FIX->V event for L0C->UB readout: keep the full barrier.
         PipeBarrier<PIPE_ALL>();
-        Relu(cUb, cUb, 128U * 128U);
+        // Stage-6 Round 3: ReLU only the live NZ C fractals, not a fixed 64 KiB.
+        Relu(cUb, cUb, liveFloats);
         PipeBarrier<PIPE_V>();
     }
 
 private:
+    // Must match the host MatmulApiTiling config in lightning_indexer_v2_tiling.cpp
+    // (SetOrgShape/SetShape(128, 256, 128) + SetFixSplit(128, 256, 64)): one
+    // L0C tile is [baseShape_M x 256] fp32 NZ; baseK stays 64 (E4).
+    static constexpr uint32_t kCubeBaseN = 256U;
+    static constexpr uint32_t kCubeBaseNBlocks = kCubeBaseN / 16U;
     TPipe* pipe_ = nullptr;
     GlobalTensor<half> queryGm_;
     GlobalTensor<half> keyGm_;
@@ -152,7 +187,6 @@ private:
     bool matmulRegistered_ = false;
     TBuf<TPosition::A1> queryL1Buf_;
     TBuf<TPosition::B1> keyL1Buf_;
-    TBuf<TPosition::VECCALC> nd2nzTmpBuf_;
     LocalTensor<half> queryL1_;
     LocalTensor<half> keyL1_;
     LiV2Arch20Matmul mm_;

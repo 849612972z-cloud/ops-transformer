@@ -1229,10 +1229,9 @@ static ge::graphStatus CheckArch20ProductionContract(const LIV2TilingInfo& info)
                                                       "Ascend310P requires 1..128 logical pages per request"),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(params.cuSeqlensQ.tensor == nullptr || params.sequsedK.tensor == nullptr ||
-                    params.cmpResidualK.tensor == nullptr || params.blockTable.tensor == nullptr ||
-                    params.metadata.tensor == nullptr,
+                    params.cmpResidualK.tensor == nullptr || params.blockTable.tensor == nullptr,
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
-                    info.opName, "required inputs", "cuQ/sequsedK/cmpResidualK/blockTable/metadata are mandatory on Ascend310P"),
+                    info.opName, "required inputs", "cuQ/sequsedK/cmpResidualK/blockTable are mandatory on Ascend310P"),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(params.cuSeqlensK.tensor != nullptr || params.sequsedQ.tensor != nullptr ||
                     params.outputIdxOffset.tensor != nullptr,
@@ -1420,23 +1419,26 @@ ge::graphStatus LightningIndexerV2Tiling::DoTiling(LIV2TilingInfo* tilingInfo)
                     matmul_tiling::DataType::DT_FLOAT16, true);
         mm.SetCType(matmul_tiling::TPosition::VECIN, matmul_tiling::CubeFormat::NZ,
                     matmul_tiling::DataType::DT_FLOAT);
-        mm.SetOrgShape(128, 128, 128);
-        mm.SetShape(128, 128, 128);
+        // Stage-6 Round 6: baseN=256 halves the L0C->UB drains per chunk.
+        mm.SetOrgShape(128, 256, 128);
+        mm.SetShape(128, 256, 128);
         mm.EnableBias(false);
-        mm.SetFixSplit(128, 128, 64);
+        mm.SetFixSplit(128, 256, 64);
         mm.SetBufferSpace(-1, -1, -1);
         AscendC::tiling::TCubeTiling rawMmTiling;
         if (mm.GetTiling(rawMmTiling) != 0) {
             OP_LOGE_WITHOUT_REPORT("LightningIndexerV2", "Ascend310P MatmulApiTiling failed");
             return ge::GRAPH_FAILED;
         }
-        // SetFixSplit does not generate the required K split on this SDK.
+        // With baseN=256 the tiler derives baseK=64 / stepKa=stepKb=2 (256*64*2B
+        // = 32 KiB fits one half of the double-buffered 64 KiB L0B). Keep the
+        // explicit K split for E4 (baseK != 128) and assert the full shape.
         rawMmTiling.baseK = 64;
         rawMmTiling.stepKa = 2;
         rawMmTiling.stepKb = 2;
         OP_CHECK_IF(rawMmTiling.usedCoreNum != 1 || rawMmTiling.singleCoreM != 128 ||
-                        rawMmTiling.singleCoreN != 128 || rawMmTiling.singleCoreK != 128 ||
-                        rawMmTiling.baseM != 128 || rawMmTiling.baseN != 128 ||
+                        rawMmTiling.singleCoreN != 256 || rawMmTiling.singleCoreK != 128 ||
+                        rawMmTiling.baseM != 128 || rawMmTiling.baseN != 256 ||
                         rawMmTiling.baseK != 64 || rawMmTiling.stepKa != 2 ||
                         rawMmTiling.stepKb != 2,
                     OP_LOGE_WITHOUT_REPORT("LightningIndexerV2", "Unexpected Ascend310P Matmul tiling after explicit override"),
@@ -1444,7 +1446,12 @@ ge::graphStatus LightningIndexerV2Tiling::DoTiling(LIV2TilingInfo* tilingInfo)
         tilingData_.set_mmTiling(reinterpret_cast<uint8_t*>(&rawMmTiling));
     }
     tilingData_.set_physicalBlockNum(tilingInfo->physicalBlockNum);
-    tilingData_.set_arch20Contract(isArch20 ? 1U : 0U);
+    // Stage-6 Round 5: when metadata is omitted, each core builds the identical
+    // fixed-topology schedule in UB from device cu_q/seqused_k/cmp_residual_k
+    // (no host D2H sync, no per-step AICPU launch, ACLGraph-refresh safe).
+    const bool hasExplicitMetadata = (tilingInfo->opParamInfo.metadata.tensor != nullptr);
+    tilingData_.set_arch20Contract(
+        isArch20 ? (hasExplicitMetadata ? LI20FIX2_SCHEDULE_FROM_GM : LI20FIX2_SCHEDULE_DEVICE_GENERATED) : 0U);
     tilingData_.set_fastPathCandidate(fastCandidate ? 1U : 0U);
     tilingData_.set_bSize(tilingInfo->bSize);
     tilingData_.set_s2Size(tilingInfo->s2Size);

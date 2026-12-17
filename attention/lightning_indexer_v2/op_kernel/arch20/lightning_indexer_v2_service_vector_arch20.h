@@ -56,7 +56,8 @@ __aicore__ inline void ProcessFullTopKRow(const LocalTensor<uint8_t>& arena,
                                           const LocalTensor<float>& score,
                                           const LocalTensor<int32_t>& indices,
                                           const LocalTensor<float>& runningValues,
-                                          const LocalTensor<int32_t>& runningIndices, bool streaming)
+                                          const LocalTensor<int32_t>& runningIndices, bool streaming,
+                                          bool runningEmpty)
 {
     LocalTensor<float> concat = arena[0].template ReinterpretCast<float>();
     LocalTensor<float> sorted = arena[16U * 1024U].template ReinterpretCast<float>();
@@ -76,6 +77,16 @@ __aicore__ inline void ProcessFullTopKRow(const LocalTensor<uint8_t>& arena,
     } else {
         BuildSortedProposals(score, indices, concat, sorted, sortTmp);
     }
+    if (runningEmpty) {
+        // Stage-6 Round 4: first valid chunk of a row. Running is still all
+        // -inf/-1, so extracting the sorted 512 proposals directly is bit-exact
+        // with MrgSort(sorted, all--inf) (finite > -inf; -inf ties keep queue 0
+        // and carry label -1 in both queues).
+        LocalTensor<uint32_t> unsignedIndices = runningIndices.template ReinterpretCast<uint32_t>();
+        Extract(runningValues, unsignedIndices, sorted, TOPK_REPEAT);
+        PipeBarrier<PIPE_V>();
+        return;
+    }
     MergeTwoIntoRunning(runningValues, runningIndices, sorted, runningProposals, merged, sortTmp);
 }
 
@@ -88,15 +99,26 @@ __aicore__ inline void ProcessCachedTopKRow(const LocalTensor<uint8_t>& arena,
                                             const LocalTensor<float>& cache,
                                             uint32_t cacheCount, bool flush,
                                             const LocalTensor<float>& runningValues,
-                                            const LocalTensor<int32_t>& runningIndices)
+                                            const LocalTensor<int32_t>& runningIndices,
+                                            bool runningEmpty)
 {
     LocalTensor<float> concat = arena[0].template ReinterpretCast<float>();
     LocalTensor<float> sorted = arena[16U * 1024U].template ReinterpretCast<float>();
     LocalTensor<float> sortTmp = arena[SMALL_SORT_TMP_OFFSET].template ReinterpretCast<float>();
     LocalTensor<float> merged = arena[SMALL_MERGE_OFFSET].template ReinterpretCast<float>();
+    BuildSortedProposals(score, indices, concat, sorted, sortTmp);
+    if (runningEmpty && cacheCount == 0U && flush) {
+        // Stage-6 Round 4: single-chunk flush with empty running TopK — extract
+        // directly, skipping slot Extract, accumulator copy, and merge vs -inf.
+        // When flush == false we must still populate cache[0] and leave running
+        // untouched (-inf/-1) so later cached tiles merge exactly once.
+        LocalTensor<uint32_t> unsignedIndices = runningIndices.template ReinterpretCast<uint32_t>();
+        Extract(runningValues, unsignedIndices, sorted, TOPK_REPEAT);
+        PipeBarrier<PIPE_V>();
+        return;
+    }
     LocalTensor<float> slot = cache[cacheCount * CACHE_SLOT_FLOATS];
     LocalTensor<int32_t> slotIndices = slot[TOPK_ITEMS].template ReinterpretCast<int32_t>();
-    BuildSortedProposals(score, indices, concat, sorted, sortTmp);
     LocalTensor<uint32_t> slotUnsigned = slotIndices.template ReinterpretCast<uint32_t>();
     Extract(slot, slotUnsigned, sorted, TOPK_REPEAT);
     PipeBarrier<PIPE_V>();
@@ -110,14 +132,45 @@ __aicore__ inline void ProcessCachedTopKRow(const LocalTensor<uint8_t>& arena,
     LocalTensor<int32_t> accumAIndices = accumA[TOPK_ITEMS].template ReinterpretCast<int32_t>();
     LocalTensor<float> accumB = arena[COMPACT_BYTES].template ReinterpretCast<float>();
     LocalTensor<int32_t> accumBIndices = accumB[TOPK_ITEMS].template ReinterpretCast<int32_t>();
+    LocalTensor<float> props0 = arena[16U * 1024U].template ReinterpretCast<float>();
+    LocalTensor<float> props1 = arena[32U * 1024U].template ReinterpretCast<float>();
+    if (runningEmpty) {
+        // Stage-6 Round 4: multi-chunk first flush. Merge the cached tiles and
+        // write the final merge directly into runningValues/Indices instead of
+        // merging the accumulator against all--inf a second time. None of
+        // accumA/accumB/props0/props1/merged/sortTmp/cache alias Running (96..112KiB).
+        VecCopyI32(accumA.template ReinterpretCast<int32_t>(), cache.template ReinterpretCast<int32_t>(),
+                   CACHE_SLOT_FLOATS);
+        bool aIsCurrent = true;
+        for (uint32_t i = 1; i + 1U < cacheCount; ++i) {
+            LocalTensor<float> src = cache[i * CACHE_SLOT_FLOATS];
+            LocalTensor<int32_t> srcIndices = src[TOPK_ITEMS].template ReinterpretCast<int32_t>();
+            if (aIsCurrent) {
+                MergeCompactPair(accumA, accumAIndices, src, srcIndices, accumB, accumBIndices,
+                                 props0, props1, merged, sortTmp);
+            } else {
+                MergeCompactPair(accumB, accumBIndices, src, srcIndices, accumA, accumAIndices,
+                                 props0, props1, merged, sortTmp);
+            }
+            aIsCurrent = !aIsCurrent;
+        }
+        LocalTensor<float> lastSrc = cache[(cacheCount - 1U) * CACHE_SLOT_FLOATS];
+        LocalTensor<int32_t> lastIndices = lastSrc[TOPK_ITEMS].template ReinterpretCast<int32_t>();
+        if (aIsCurrent) {
+            MergeCompactPair(accumA, accumAIndices, lastSrc, lastIndices,
+                             runningValues, runningIndices, props0, props1, merged, sortTmp);
+        } else {
+            MergeCompactPair(accumB, accumBIndices, lastSrc, lastIndices,
+                             runningValues, runningIndices, props0, props1, merged, sortTmp);
+        }
+        return;
+    }
     VecCopyI32(accumA.template ReinterpretCast<int32_t>(), cache.template ReinterpretCast<int32_t>(),
                CACHE_SLOT_FLOATS);
     bool aIsCurrent = true;
     for (uint32_t i = 1; i < cacheCount; ++i) {
         LocalTensor<float> src = cache[i * CACHE_SLOT_FLOATS];
         LocalTensor<int32_t> srcIndices = src[TOPK_ITEMS].template ReinterpretCast<int32_t>();
-        LocalTensor<float> props0 = arena[16U * 1024U].template ReinterpretCast<float>();
-        LocalTensor<float> props1 = arena[32U * 1024U].template ReinterpretCast<float>();
         if (aIsCurrent) {
             MergeCompactPair(accumA, accumAIndices, src, srcIndices, accumB, accumBIndices,
                              props0, props1, merged, sortTmp);
@@ -129,8 +182,6 @@ __aicore__ inline void ProcessCachedTopKRow(const LocalTensor<uint8_t>& arena,
     }
     LocalTensor<float> cachedValues = aIsCurrent ? accumA : accumB;
     LocalTensor<int32_t> cachedIndices = aIsCurrent ? accumAIndices : accumBIndices;
-    LocalTensor<float> props0 = arena[16U * 1024U].template ReinterpretCast<float>();
-    LocalTensor<float> props1 = arena[32U * 1024U].template ReinterpretCast<float>();
     MergeCompactPair(cachedValues, cachedIndices, runningValues, runningIndices,
                      runningValues, runningIndices, props0, props1, merged, sortTmp);
 }

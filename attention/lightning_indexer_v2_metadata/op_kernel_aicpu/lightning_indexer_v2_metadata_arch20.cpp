@@ -204,17 +204,23 @@ Li20Fix2BuildStatus BuildFixedTopology(const Li20Fix2ProducerInput& input, uint3
         }
     }
 
-    for (uint32_t core = 0U; core < input.coreNum; ++core) {
-        const auto range = BalancedRange(totalSmallTasks, input.coreNum, core);
-        cores[core].smallTaskLo = range.first;
-        cores[core].smallTaskHi = range.second;
-        cores[core].smallCost = (range.second - range.first) * 4U;
-    }
+    // Stage-6 Round 1: when independent query rows or q-tiles already fill all
+    // cores, keep each small q-tile whole on one core (query-parallel direct).
+    // Splitting KV across cores there only adds GM partial round-trips, SyncAll
+    // and LD merges without adding useful parallelism. With fewer than `coreNum`
+    // query rows AND q-tiles (e.g. single-request long-KV decode), retain the
+    // 8-core KV-split partial path.
+    const bool queryParallelDirect =
+        (static_cast<uint32_t>(totalQuery) >= input.coreNum) ||
+        (static_cast<uint32_t>(qTiles.size()) >= input.coreNum);
 
-    // Small ranges are known before full placement. Full tiles remain atomic;
-    // least-loaded selection accounts for both costs and ties by lowest core.
-    for (QTileBuild& tile : qTiles) {
-        if (tile.full) {
+    auto placeFullTiles = [&]() {
+        // Small ranges are known before full placement. Full tiles remain atomic;
+        // least-loaded selection accounts for both costs and ties by lowest core.
+        for (QTileBuild& tile : qTiles) {
+            if (!tile.full) {
+                continue;
+            }
             uint32_t selected = 0U;
             uint32_t selectedLoad = cores[0].fullCost + cores[0].smallCost;
             for (uint32_t core = 1U; core < input.coreNum; ++core) {
@@ -228,9 +234,83 @@ Li20Fix2BuildStatus BuildFixedTopology(const Li20Fix2ProducerInput& input, uint3
             tile.lastCore = selected;
             ++cores[selected].fullQCount;
             cores[selected].fullCost += tile.cost;
-            continue;
         }
-        if (tile.taskCount != 0U) {
+    };
+
+    if (queryParallelDirect) {
+        std::vector<uint32_t> smallOrder;
+        smallOrder.reserve(qTiles.size());
+        for (uint32_t q = 0U; q < qTiles.size(); ++q) {
+            if (!qTiles[q].full) {
+                smallOrder.push_back(q);
+            }
+        }
+        // Contiguous whole-tile partition near the proportional task share.
+        const uint32_t nSmall = static_cast<uint32_t>(smallOrder.size());
+        uint32_t cursor = 0U;
+        uint32_t taskCursor = 0U;
+        for (uint32_t core = 0U; core < input.coreNum; ++core) {
+            const uint32_t lo = taskCursor;
+            const uint32_t remTiles = nSmall - cursor;
+            const uint32_t remCores = input.coreNum - core;
+            if (remTiles != 0U) {
+                const uint32_t target = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(totalSmallTasks) * (core + 1U)) / input.coreNum);
+                const uint32_t maxTake = remTiles < remCores ? 1U : (remTiles - remCores + 1U);
+                const uint32_t minTake = remCores == 1U ? remTiles : (remTiles >= remCores ? 1U : 0U);
+                uint32_t taken = 0U;
+                uint32_t sum = 0U;
+                while (taken < maxTake) {
+                    const uint32_t t = qTiles[smallOrder[cursor + taken]].taskCount;
+                    if (taken >= minTake) {
+                        // Compare cumulative task prefixes against the cumulative
+                        // target share and stop before a tile that moves us away.
+                        const uint32_t current = taskCursor + sum;
+                        const uint32_t next = current + t;
+                        const uint32_t beforeDist = target > current ? target - current : current - target;
+                        const uint32_t afterDist = target > next ? target - next : next - target;
+                        if (afterDist >= beforeDist) {
+                            break;
+                        }
+                    }
+                    sum += t;
+                    ++taken;
+                }
+                cursor += taken;
+                taskCursor += sum;
+            }
+            cores[core].smallTaskLo = lo;
+            cores[core].smallTaskHi = taskCursor;
+            cores[core].smallCost = (taskCursor - lo) * 4U;
+        }
+        placeFullTiles();
+        uint32_t core = 0U;
+        for (QTileBuild& tile : qTiles) {
+            if (tile.full || tile.taskCount == 0U) {
+                continue;
+            }
+            while (core + 1U < input.coreNum && tile.firstTask >= cores[core].smallTaskHi) {
+                ++core;
+            }
+            if (tile.firstTask < cores[core].smallTaskLo ||
+                tile.firstTask + tile.taskCount > cores[core].smallTaskHi) {
+                return Li20Fix2BuildStatus::INTERNAL;
+            }
+            tile.firstCore = core;
+            tile.lastCore = core;
+        }
+    } else {
+        for (uint32_t core = 0U; core < input.coreNum; ++core) {
+            const auto range = BalancedRange(totalSmallTasks, input.coreNum, core);
+            cores[core].smallTaskLo = range.first;
+            cores[core].smallTaskHi = range.second;
+            cores[core].smallCost = (range.second - range.first) * 4U;
+        }
+        placeFullTiles();
+        for (QTileBuild& tile : qTiles) {
+            if (tile.full || tile.taskCount == 0U) {
+                continue;
+            }
             tile.firstCore = CoreForTask(cores, tile.firstTask);
             tile.lastCore = CoreForTask(cores, tile.firstTask + tile.taskCount - 1U);
             if (tile.firstCore >= input.coreNum || tile.lastCore >= input.coreNum) {
@@ -254,8 +334,9 @@ Li20Fix2BuildStatus BuildFixedTopology(const Li20Fix2ProducerInput& input, uint3
     mergeTiles.reserve(qTiles.size());
     for (uint32_t q = 0U; q < qTiles.size(); ++q) {
         const QTileBuild& tile = qTiles[q];
-        const bool direct = tile.full || tile.taskCount == 1U;
-        const bool partialEligible = !tile.full && tile.taskCount > 1U;
+        const bool direct = tile.full || tile.taskCount == 1U ||
+                            (queryParallelDirect && tile.taskCount > 1U);
+        const bool partialEligible = !tile.full && !direct && tile.taskCount > 1U;
         metadata[qTileOffset + q * LI20FIX2_QTILE_WORDS] =
             Li20Fix2PackQTileWord0(tile.batchId, tile.qStart, tile.rows, tile.full, tile.taskCount, 0U);
         metadata[qTileOffset + q * LI20FIX2_QTILE_WORDS + 1U] =

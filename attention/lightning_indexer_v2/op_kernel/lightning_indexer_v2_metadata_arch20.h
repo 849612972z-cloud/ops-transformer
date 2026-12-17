@@ -39,6 +39,10 @@ inline constexpr uint32_t LI20FIX2_FLAGS = 0x00000007U; // fixed topology, read-
 inline constexpr uint32_t LI20FIX2_LAYOUT_ATTR = 0x14030204U; // TND/PA, mask3, cmp4, 4Q/1K, D128
 inline constexpr uint32_t LI20FIX2_MATMUL_TILING_ID = 0x20024002U; // K=128, baseK=64, stepKa=stepKb=2
 inline constexpr uint32_t LI20FIX2_SOURCE_EXPLICIT_CUBE = 1U; // source marker only; not a runtime enum
+// Stage-6 Round 5: arch20 schedule mode carried in LIV2TilingData::arch20Contract
+// (keeps sizeof(LIV2TilingData) == 320B and all field offsets unchanged).
+inline constexpr uint32_t LI20FIX2_SCHEDULE_FROM_GM = 1U;          // explicit metadata tensor (v2 ABI)
+inline constexpr uint32_t LI20FIX2_SCHEDULE_DEVICE_GENERATED = 2U; // metadata == nullptr: build schedule in UB per core
 
 enum Li20Fix2HeaderField : uint32_t {
     LI20H_MAGIC = 0,
