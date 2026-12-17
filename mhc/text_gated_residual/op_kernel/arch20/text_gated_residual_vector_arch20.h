@@ -98,6 +98,21 @@ __aicore__ inline void ZeroPaddedRowsF32Nz(const AscendC::LocalTensor<float>& nz
     AscendC::PipeBarrier<PIPE_V>();
 }
 
+// Mask padded rows [mActual, mPad) in an NZ fp16 tensor [nPad/16, mPad, 16] to 0.0h.
+__aicore__ inline void ZeroPaddedRowsHalfNz(const AscendC::LocalTensor<half>& nzBuf, uint32_t mActual, uint32_t mPad,
+                                            uint32_t nPad)
+{
+    if (mActual >= mPad) {
+        return;
+    }
+    const uint32_t padElems = (mPad - mActual) * 16U;
+    const uint32_t nFracs = nPad / 16U;
+    for (uint32_t nb = 0U; nb < nFracs; ++nb) {
+        AscendC::Duplicate(nzBuf[nb * mPad * 16U + mActual * 16U], static_cast<half>(0.0f), padElems);
+    }
+    AscendC::PipeBarrier<PIPE_V>();
+}
+
 // Two-step WholeReduceSum leaving scalar sum in sumOut[0] on PIPE_V (no PIPE_ALL stall).
 // Precondition: 16 <= len <= 2048, len % 16 == 0, src capacity >= AlignUp(len, 64).
 __aicore__ inline void ReduceSumStripToUbF32(const AscendC::LocalTensor<float>& sumOut,
@@ -277,7 +292,11 @@ __aicore__ inline void RunV0RmsNorm(
     }
 }
 
-// V1 (down): z = down_raw / C; SiLU(z) = z / (1 + exp(-z)) in fp32 (exact Div), Cast(CAST_NONE) -> fp16 NZ.
+// V1 (down): emits -SiLU(down_raw / C) in fp32 (exact Div), Cast(CAST_NONE) -> fp16 NZ.
+// With z' = -down_raw/C (fl(a*(-c)) == -fl(a*c) bit-exactly), -SiLU(z) = z' / (1 + exp(z')), so the chain drops
+// the separate negation pass. The downstream up GEMM (G2) consumes -SiLU and, being sign-symmetric in its fp32
+// accumulation, produces -up directly. V2 can therefore compute sigmoid(up)*xNorm as xNorm/(1+exp(-up)) with
+// Exp fed straight from the GEMM output (no full-width Muls(-1) pass over the V2 tile).
 __aicore__ inline void RunV1Silu(
     const AscendC::LocalTensor<half>& out16Ub, const AscendC::LocalTensor<float>& rawF32Ub,
     const AscendC::LocalTensor<float>& tmp1Ub, const AscendC::LocalTensor<float>& tmp2Ub,
@@ -285,15 +304,9 @@ __aicore__ inline void RunV1Silu(
 {
     ZeroPaddedRowsF32Nz(rawF32Ub, mActual, mPad, nPad);
     const uint32_t total = mPad * nPad; // <= 64 * 128 = 8192
-    AscendC::Muls(tmp1Ub, rawF32Ub, invC, total);
+    AscendC::Muls(tmp1Ub, rawF32Ub, -invC, total);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Muls(tmp2Ub, tmp1Ub, -1.0f, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Mins(tmp2Ub, tmp2Ub, HC20_EXP_CLAMP, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Maxs(tmp2Ub, tmp2Ub, -HC20_EXP_CLAMP, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Exp(tmp2Ub, tmp2Ub, total);
+    AscendC::Exp(tmp2Ub, tmp1Ub, total);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Adds(tmp2Ub, tmp2Ub, 1.0f, total);
     AscendC::PipeBarrier<PIPE_V>();
@@ -337,9 +350,7 @@ __aicore__ inline void RunV1Inject(
     const uint32_t totalNz = mPad * 16U; // <= 1024
     AscendC::Muls(tmp1Ub, accG3Ub, -invC, totalNz);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Mins(tmp1Ub, tmp1Ub, HC20_EXP_CLAMP, totalNz);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Maxs(tmp1Ub, tmp1Ub, -HC20_EXP_CLAMP, totalNz);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(tmp1Ub, tmp1Ub, totalNz);
     AscendC::PipeBarrier<PIPE_V>();
@@ -398,13 +409,8 @@ __aicore__ inline void RunV2SigmoidMixChannel(
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::Cast(xnF32Ub, xn16Ub, AscendC::RoundMode::CAST_NONE, chunk);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Muls(tmpUb, upF32Ub[off], -1.0f, chunk);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mins(tmpUb, tmpUb, HC20_EXP_CLAMP, chunk);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Maxs(tmpUb, tmpUb, -HC20_EXP_CLAMP, chunk);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Exp(tmpUb, tmpUb, chunk);
+        // upF32Ub already carries -up (V1 emits -SiLU, G2 is sign-symmetric): exp(-up) is direct.
+        AscendC::Exp(tmpUb, upF32Ub[off], chunk);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Adds(tmpUb, tmpUb, 1.0f, chunk);
         AscendC::PipeBarrier<PIPE_V>();
@@ -663,12 +669,18 @@ __aicore__ inline void RunV0Collaborative(
                 AscendC::Cast(xInSlots[slot], xF32Ub, AscendC::RoundMode::CAST_NONE, batchElems);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                // Transpose [curRows, H] -> [H/16, curRows, 16] in UB using curRows <= 4 pure PIPE_V Adds calls!
+                // Block-strided repack [curRows, H] -> [H/16, curRows, 16] in UB at full vector width:
+                // one repeat moves 8 fracs (128 halfs = 8 32B blocks) of one row. Source blocks are contiguous
+                // (srcBlkStride=1), destination blocks are spaced curRows 32B blocks (dstBlkStride=curRows);
+                // repeats advance 8 fracs (srcRepStride=8, dstRepStride=8*curRows). Fast path guarantees
+                // H % 512 == 0 so hFracs % 8 == 0; this cuts transpose repeats 8x vs the mask=16 loop.
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[slot]);
-                const AscendC::UnaryRepeatParams rowToNzParams(1U, 1U, static_cast<uint8_t>(curRows), 1U);
+                const AscendC::UnaryRepeatParams rowToNzWide(
+                    static_cast<uint16_t>(curRows), 1U, static_cast<uint8_t>(8U * curRows), 8U);
+                const uint8_t hFracGroups = static_cast<uint8_t>(hFracs8 / 8U);
                 for (uint32_t r = 0U; r < curRows; ++r) {
                     AscendC::Adds(outNzSlots[slot][r * 16U], xInSlots[slot][r * H], static_cast<half>(0.0f),
-                                  16ULL, hFracs8, rowToNzParams);
+                                  128ULL, hFracGroups, rowToNzWide);
                 }
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVM2[slot]);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(evVM3[slot]);
@@ -866,10 +878,11 @@ __aicore__ inline void RunV0Collaborative(
     }
 }
 
-// Path B Batched V2 per-channel step (single-pass <= 8192 floats, zero VecCopyF32, exact Div(xNorm, 1+exp(-up))).
-// Caller guarantees xn16Ub already holds wsXnormWave[d0*mPad .. +mPad*hActual] and cUb holds Cube G2 output on PIPE_V.
-// Zero PIPE_ALL barriers so MTE2 prefetch and MTE3 stores overlap fully!
-__aicore__ inline void RunV2SigmoidMixChannelDirect(
+// Path B Batched V2 per-channel step (default / fallback variant, exact fp32 Div(xNorm, 1+exp(-up))).
+// Single-pass <= 8192 floats, zero VecCopyF32. Caller guarantees xn16Ub already holds
+// wsXnormWave[d0*mPad .. +mPad*hActual] and cUb holds Cube G2 output on PIPE_V.
+// Zero PIPE_ALL barriers so MTE2 prefetch and MTE3 stores overlap fully.
+__aicore__ inline void RunV2SigmoidMixChannelDirectF32(
     const AscendC::LocalTensor<float>& mixAccUb, const AscendC::LocalTensor<float>& cUb,
     const AscendC::LocalTensor<half>& xn16Ub, const AscendC::LocalTensor<float>& xnF32Ub,
     const AscendC::LocalTensor<float>& tmpUb, uint32_t mActual, uint32_t mPad, uint32_t hActual,
@@ -878,17 +891,12 @@ __aicore__ inline void RunV2SigmoidMixChannelDirect(
     const uint32_t total = mPad * hActual; // <= 64 * 128 = 8192 (128 repeats <= 255)
     AscendC::Cast(xnF32Ub, xn16Ub, AscendC::RoundMode::CAST_NONE, total);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVMte2); // xn16Ub is now free for next tile's MTE2 prefetch!
-    AscendC::Muls(tmpUb, cUb, -1.0f, total);
+    // cUb already carries -up (V1 emits -SiLU, G2 accumulation is sign-symmetric): exp(-up) is direct.
+    AscendC::Exp(tmpUb, cUb, total);
     AscendC::PipeBarrier<PIPE_V>();
     if (mActual < mPad) {
         ZeroPaddedRowsF32Nz(tmpUb, mActual, mPad, hActual);
     }
-    AscendC::Mins(tmpUb, tmpUb, HC20_EXP_CLAMP, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Maxs(tmpUb, tmpUb, -HC20_EXP_CLAMP, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Exp(tmpUb, tmpUb, total);
-    AscendC::PipeBarrier<PIPE_V>();
     AscendC::Adds(tmpUb, tmpUb, 1.0f, total);
     AscendC::PipeBarrier<PIPE_V>();
     if (isFirstChannel) {
@@ -899,6 +907,75 @@ __aicore__ inline void RunV2SigmoidMixChannelDirect(
         AscendC::Add(mixAccUb, mixAccUb, tmpUb, total);
     }
     AscendC::PipeBarrier<PIPE_V>();
+}
+
+// Path B Batched V2 per-channel step (large-M / prefill specialized variant, half-precision nonlinearity
+// with FMA-refined reciprocal + mixed vmla).
+// cUb (-up, fp32 NZ) is cast to fp16, upper-clamped (prevents exp overflow), exponentiated with half vexp and
+// incremented to a = 1 + exp(-up) in half. The half vrec approximation is then refined to a near correctly
+// rounded fp16 reciprocal using two fused vmadd steps:
+//   1) res = 1 - a*r0        (FusedMulAdd, small result keeps full half relative accuracy)
+//   2) r   = r0*res + r0      (FusedMulAdd, single rounding)
+// Finally xNorm (already fp16) is multiplied and accumulated straight into the fp32 mixAcc via mixed vmla
+// (MulAddDst<float, half>: half*half -> fp32). This removes the fp32 Cast(xNorm), fp32 Exp, fp32 Adds and
+// fp32 Div/Add passes; one Counter mask setup covers the whole half chain.
+// Caller guarantees xn16Ub holds wsXnormWave[d0*mPad .. +mPad*hActual], onesHalfUb is filled with 1.0h,
+// and cUb holds Cube G2 output on PIPE_V. Zero PIPE_ALL barriers so MTE2 prefetch and MTE3 stores overlap.
+__aicore__ inline void RunV2SigmoidMixChannelDirectHalf(
+    const AscendC::LocalTensor<float>& mixAccUb, const AscendC::LocalTensor<float>& cUb,
+    const AscendC::LocalTensor<half>& xn16Ub, const AscendC::LocalTensor<half>& upHalfUb,
+    const AscendC::LocalTensor<half>& expHalfUb, const AscendC::LocalTensor<half>& sigHalfUb,
+    const AscendC::LocalTensor<half>& onesHalfUb,
+    uint32_t mActual, uint32_t mPad, uint32_t hActual, bool isFirstChannel, AscendC::TEventID evVMte2)
+{
+    const uint32_t total = mPad * hActual; // <= 8192 elements
+    if (isFirstChannel) {
+        AscendC::Duplicate(mixAccUb, 0.0f, total);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+    AscendC::UnaryRepeatParams castParams; // fp32 -> fp16 halves the destination repeat stride (4 blocks)
+    castParams.dstRepStride /= AscendC::HALF_FACTOR;
+    const AscendC::UnaryRepeatParams unaryParams;
+    const AscendC::BinaryRepeatParams halfBinParams;
+    AscendC::BinaryRepeatParams mlaParams;
+    mlaParams.src0RepStride = AscendC::HALF_DEFAULT_REPEAT_STRIDE;
+    mlaParams.src1RepStride = AscendC::HALF_DEFAULT_REPEAT_STRIDE;
+
+    // P84 Counter mode: one mask setup for the entire chain, all ops emitted with isSetMask=false.
+    AscendC::SetMaskCount();
+    AscendC::SetVectorMask<half, AscendC::MaskMode::COUNTER>(static_cast<int32_t>(total));
+
+    AscendC::Cast<half, float, false>(upHalfUb, cUb, AscendC::RoundMode::CAST_NONE,
+                                      AscendC::MASK_PLACEHOLDER, 1U, castParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    // Upper clamp only: exp(11)=59874 stays finite (no Inf in FMA); exp(-large) underflows cleanly to 0.
+    AscendC::Mins<half, false>(upHalfUb, upHalfUb, static_cast<half>(11.0f),
+                               AscendC::MASK_PLACEHOLDER, 1U, unaryParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Exp<half, false>(expHalfUb, upHalfUb, AscendC::MASK_PLACEHOLDER, 1U, unaryParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds<half, false>(expHalfUb, expHalfUb, static_cast<half>(1.0f),
+                               AscendC::MASK_PLACEHOLDER, 1U, unaryParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Reciprocal<half, false>(sigHalfUb, expHalfUb, AscendC::MASK_PLACEHOLDER, 1U, unaryParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    // upHalfUb is dead after Exp and reused here as the refinement scratch.
+    AscendC::Muls<half, false>(upHalfUb, sigHalfUb, static_cast<half>(-1.0f),
+                               AscendC::MASK_PLACEHOLDER, 1U, unaryParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    // res = a * (-r0) + 1 = 1 - a*r0  (single rounding, small magnitude)
+    AscendC::FusedMulAdd<half, false>(upHalfUb, expHalfUb, onesHalfUb, AscendC::MASK_PLACEHOLDER, 1U,
+                                      halfBinParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    // r = r0 * res + r0  (single rounding back into fp16)
+    AscendC::FusedMulAdd<half, false>(upHalfUb, sigHalfUb, sigHalfUb, AscendC::MASK_PLACEHOLDER, 1U,
+                                      halfBinParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::MulAddDst<float, half, false>(mixAccUb, upHalfUb, xn16Ub, AscendC::MASK_PLACEHOLDER, 1U, mlaParams);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVMte2);
+    AscendC::SetMaskNorm();
+    AscendC::ResetMask();
 }
 
 // Path B Batched V2 finalize: scale mixAcc by 1/C, Cast(CAST_NONE) -> outNzUb, transpose NZ -> row-major outRowUb
@@ -918,10 +995,22 @@ __aicore__ inline void RunV2StoreMixedPipelined(
     // Wait for prior MTE3 store from outRowUb slot before overwriting it on PIPE_V.
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evMte3V);
     const uint32_t hFracs = hActual / 16U;
-    const AscendC::UnaryRepeatParams nzToRowParams(1U, 1U, static_cast<uint8_t>(hFracs), 1U);
-    for (uint32_t f = 0U; f < hFracs; ++f) {
-        AscendC::Adds(outRowUb[f * 16U], outNzUb[f * mPad * 16U], static_cast<half>(0.0f),
-                      16ULL, static_cast<uint8_t>(mActual), nzToRowParams);
+    if ((hFracs % 8U) == 0U) {
+        // Full-width NZ->row-major repack (hTile=128 => hFracs=8): one repeat moves 8 fracs (128 halfs) of one
+        // row. Source fracs are mPad 32B-blocks apart (srcBlkStride=mPad), dst blocks are contiguous
+        // (dstBlkStride=1); each repeat advances one row (srcRepStride=1, dstRepStride=hFracs).
+        const AscendC::UnaryRepeatParams nzToRowWide(1U, static_cast<uint16_t>(mPad),
+                                                     static_cast<uint8_t>(hFracs), 1U);
+        for (uint32_t f0 = 0U; f0 < hFracs; f0 += 8U) {
+            AscendC::Adds(outRowUb[f0 * 16U], outNzUb[f0 * mPad * 16U], static_cast<half>(0.0f),
+                          128ULL, static_cast<uint8_t>(mActual), nzToRowWide);
+        }
+    } else {
+        const AscendC::UnaryRepeatParams nzToRowParams(1U, 1U, static_cast<uint8_t>(hFracs), 1U);
+        for (uint32_t f = 0U; f < hFracs; ++f) {
+            AscendC::Adds(outRowUb[f * 16U], outNzUb[f * mPad * 16U], static_cast<half>(0.0f),
+                          16ULL, static_cast<uint8_t>(mActual), nzToRowParams);
+        }
     }
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(evVMte3);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(evVMte3);
@@ -957,13 +1046,8 @@ __aicore__ inline void RunV2DecodeUbDirectChannel(
     AscendC::PipeBarrier<PIPE_V>();
 
     const uint32_t total = mActual * hActual; // <= 4 * 128 = 512
-    AscendC::Muls(tmpUb, upRowUb, -1.0f, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Mins(tmpUb, tmpUb, HC20_EXP_CLAMP, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Maxs(tmpUb, tmpUb, -HC20_EXP_CLAMP, total);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Exp(tmpUb, tmpUb, total);
+    // upRowUb already carries -up (V1 emits -SiLU, G2 is sign-symmetric): exp(-up) is direct.
+    AscendC::Exp(tmpUb, upRowUb, total);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Adds(tmpUb, tmpUb, 1.0f, total);
     AscendC::PipeBarrier<PIPE_V>();

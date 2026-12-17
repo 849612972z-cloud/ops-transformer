@@ -143,6 +143,46 @@ bool IsNdFormatOrNull(const aclTensor* tensor)
     return !op::IsPrivateFormat(tensor->GetStorageFormat()) && !op::IsPrivateFormat(tensor->GetViewFormat());
 }
 
+// Fast path for a normalized dense row-major ND tensor whose storage shape equals its view shape:
+// l0op::Contiguous returns such a tensor unchanged, so the Contiguous call can be skipped.
+// Tensors whose storage shape is laid out differently (e.g. flat 1-D storage metadata for rank>=2
+// views, as produced by the PyTorch adapters) or that are non-dense / non-ND fall back to
+// l0op::Contiguous so the exact view normalization it performs is preserved.
+bool IsDenseNdContiguous(const aclTensor* tensor)
+{
+    if (tensor == nullptr) {
+        return false;
+    }
+    if (tensor->GetViewFormat() != Format::FORMAT_ND || tensor->GetStorageFormat() != Format::FORMAT_ND) {
+        return false;
+    }
+    if (tensor->GetViewOffset() != 0 || tensor->GetStorageOffset() != 0) {
+        return false;
+    }
+    const auto& shape = tensor->GetViewShape();
+    const auto& storage = tensor->GetStorageShape();
+    const auto& strides = tensor->GetViewStrides();
+    const auto dimNum = shape.GetDimNum();
+    if (dimNum == 0 || storage.GetDimNum() != dimNum || strides.size() != dimNum) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (int64_t i = static_cast<int64_t>(dimNum) - 1; i >= 0; --i) {
+        const int64_t dim = shape.GetDim(i);
+        if (dim <= 0 || storage.GetDim(i) != dim) {
+            return false;
+        }
+        if (strides[i] != expected) {
+            return false;
+        }
+        if (expected > std::numeric_limits<int64_t>::max() / dim) {
+            return false;
+        }
+        expected *= dim;
+    }
+    return true;
+}
+
 aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
     const aclTensor* x, const aclTensor* wDown, const aclTensor* wUp, const aclTensor* wGateOptional,
     const aclTensor* gammaOptional, int64_t channels, double eps, bool needBackward, int64_t weightLayout,
@@ -151,6 +191,7 @@ aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
     aclOpExecutor** executor)
 {
     const bool useCombine = wGateOptional != nullptr;
+    const bool isDav2002 = IsDav2002();
     CHECK_COND(weightLayout == HC_WEIGHT_LAYOUT_STANDARD || weightLayout == HC_WEIGHT_LAYOUT_PACKED_DOWN_UP,
                ACLNN_ERR_PARAM_INVALID, "weight_layout must be 0 (standard ND) or 1 (prepacked down/up).");
     const aclnnStatus paramStatus = CheckParams(x, wDown, wUp, mixed, wGateOptional, useCombine, channels, needBackward,
@@ -177,11 +218,7 @@ aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
         if (wGateOptional != nullptr) {
             CHECK_COND(wGateOptional->GetDataType() == xDtype, ACLNN_ERR_PARAM_INVALID, "w_gate dtype must match x.");
         }
-        if (gammaOptional != nullptr) {
-            CHECK_COND(gammaOptional->GetDataType() == DataType::DT_FLOAT, ACLNN_ERR_PARAM_INVALID,
-                       "gamma must be FLOAT32.");
-        }
-        if (IsDav2002()) {
+        if (isDav2002) {
             CHECK_COND(xDtype == DataType::DT_FLOAT16, ACLNN_ERR_PARAM_INVALID,
                        "Ascend310P (DAV_2002) only supports FLOAT16; BF16 is unsupported.");
             CHECK_COND(!needBackward, ACLNN_ERR_PARAM_INVALID,
@@ -205,7 +242,7 @@ aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
         // Explicit layout-marker rejection. The prepacked down/up layout is only valid for the
         // Ascend310P 8-core Path B N-split Qwen4 geometry; w_gate must stay standard ND [C, D]
         // (its shape/dtype is already validated above and is never packed by this ABI).
-        CHECK_COND(IsDav2002(), ACLNN_ERR_PARAM_INVALID,
+        CHECK_COND(isDav2002, ACLNN_ERR_PARAM_INVALID,
                    "weight_layout=1 is only supported on Ascend310P (DAV_2002).");
         const int64_t dDim = x->GetViewShape().GetDim(HC_FEATURE_DIM);
         const int64_t hDim = dDim / channels;
@@ -245,18 +282,24 @@ aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
     CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
     auto executorPtr = uniqueExecutor.get();
 
-    auto xCont = l0op::Contiguous(x, executorPtr);
-    auto wDownCont = l0op::Contiguous(wDown, executorPtr);
-    auto wUpCont = l0op::Contiguous(wUp, executorPtr);
+    const auto toContiguous = [executorPtr](const aclTensor* tensor) -> const aclTensor* {
+        if (IsDenseNdContiguous(tensor)) {
+            return tensor;
+        }
+        return l0op::Contiguous(tensor, executorPtr);
+    };
+    auto xCont = toContiguous(x);
+    auto wDownCont = toContiguous(wDown);
+    auto wUpCont = toContiguous(wUp);
     CHECK_RET(xCont != nullptr && wDownCont != nullptr && wUpCont != nullptr, ACLNN_ERR_INNER_NULLPTR);
     const aclTensor* wGateCont = nullptr;
     if (wGateOptional != nullptr) {
-        wGateCont = l0op::Contiguous(wGateOptional, executorPtr);
+        wGateCont = toContiguous(wGateOptional);
         CHECK_RET(wGateCont != nullptr, ACLNN_ERR_INNER_NULLPTR);
     }
     const aclTensor* gammaCont = nullptr;
     if (gammaOptional != nullptr) {
-        gammaCont = l0op::Contiguous(gammaOptional, executorPtr);
+        gammaCont = toContiguous(gammaOptional);
         CHECK_RET(gammaCont != nullptr, ACLNN_ERR_INNER_NULLPTR);
     }
 
@@ -281,24 +324,12 @@ aclnnStatus TextGatedResidualGetWorkspaceSizeImpl(
 aclnnStatus RunTextGatedResidualKernel(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
                                        aclrtStream stream)
 {
-    // dav-m200 (Ascend310P): the 8-core N-split path synchronises with the software SyncAll. Every core adds 1
-    // to its own flag and waits until the flags of all cores sum up to 8 * (own flag + 1), which is only a
-    // barrier when all flags start equal. A recycled workspace holds arbitrary data and unequal flags make cores
-    // hang or pass early (measured), so the 256 B flag area at userWs + 0 must be zero before each launch.
-    // ACLNN does not clear workspaces, hence this memset on the op's own stream (ACLGraph captures it with the
-    // kernel). `executor` is never dereferenced: on a repeat call it is the aclnn executor-cache wrapper.
-    static constexpr uint64_t kDav2002ReservedWs = 2ULL * 1024ULL * 1024ULL;   // GetUserWorkspace() offset
-    static constexpr uint64_t kDav2002BarrierBytes = 256ULL;                   // 8 cores * 32 B
-    if (IsDav2002() && workspace != nullptr && workspaceSize >= kDav2002ReservedWs + kDav2002BarrierBytes) {
-        const aclError clearRet = aclrtMemsetAsync(static_cast<uint8_t*>(workspace) + kDav2002ReservedWs,
-                                                   kDav2002BarrierBytes, 0, kDav2002BarrierBytes, stream);
-        if (clearRet != ACL_SUCCESS) {
-            OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER,
-                                   "TextGatedResidual DAV_2002 workspace barrier clear failed, status=%d.",
-                                   static_cast<int32_t>(clearRet));
-            return ACLNN_ERR_INNER;
-        }
-    }
+    // dav-m200 (Ascend310P): the 8-core N-split path uses a software SyncAll barrier on a persistent
+    // device flag pool that host tiling allocates/zeroes once per device (uniform increment per barrier,
+    // counters stay equal across launches and ACLGraph replays). No per-launch workspace clear task or
+    // aclrtMemsetAsync host call is needed; `executor` is not dereferenced here.
+    (void)workspace;
+    (void)workspaceSize;
     const auto status = CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
     if (status != ACLNN_SUCCESS) {
         OP_LOGE_WITHOUT_REPORT(ACLNN_ERR_INNER, "TextGatedResidual launch failed, status=%d.", status);

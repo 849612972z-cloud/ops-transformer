@@ -142,7 +142,13 @@ extern "C" __global__ __aicore__ void text_gated_residual(GM_ADDR x, GM_ADDR w_d
         return;
     }
     AscendC::TPipe pipe;
-    HcArch20::RunTextGatedResidualArch20(x, w_down, w_up, w_gate, gamma, mixed, inject, userWs, &tilingData, &pipe);
+    if (TILING_KEY_IS(0)) {
+        HcArch20::RunTextGatedResidualArch20(x, w_down, w_up, w_gate, gamma, mixed, inject, userWs, &tilingData,
+                                             &pipe);
+    } else if (TILING_KEY_IS(1)) {
+        HcArch20::RunTextGatedResidualArch20HalfV2(x, w_down, w_up, w_gate, gamma, mixed, inject, userWs, &tilingData,
+                                                   &pipe);
+    }
     return;
 #else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
