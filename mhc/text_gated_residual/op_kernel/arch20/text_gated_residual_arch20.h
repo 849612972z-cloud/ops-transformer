@@ -23,13 +23,87 @@ namespace HcArch20 {
 
 static constexpr uint32_t HC20_CUB_FLOATS =
     HcArch20Common::HC20_M_TILE_PATH_A * HcArch20Common::HC20_BASE_N; // 64 * 128 = 8192 floats = 32 KB
-static constexpr uint32_t HC20_ARENA_FLOATS = 40960U;                 // 160 KB shared UB arena
+static constexpr uint32_t HC20_ARENA_FLOATS = 41984U;                 // 164 KB shared UB arena (P66 padded NZ staging slots)
 static constexpr uint32_t HC20_GATHER_OFF_ELEMS = 1024U;              // 4 KB (covers mTile=64 * C<=10 = 640)
 static constexpr uint32_t HC20_SYNC_UB_BYTES = 512U;                  // 0.5 KB (total TPipe UB = 196.5 KB <= 224 KB)
 
-class TextGatedResidualArch20 {
+// Software cross-core barrier over a persistent GM flag area (8 cores x 32 B).
+// Each core increments its own counter monotonically; the host zeroes the pool once, so after every
+// barrier all 8 counters stay equal and the area never needs a per-call host clear. The arrival
+// sum is accumulated in int64 so 8*counter cannot overflow the int32 comparison at 2^28 calls.
+__aicore__ inline void HcPersistentSyncAll(const AscendC::GlobalTensor<int32_t>& gmWorkspace,
+                                           const AscendC::LocalTensor<int32_t>& ubWorkspace,
+                                           AscendC::TPipe* pipe, uint32_t coreId)
+{
+    constexpr uint32_t kBlkInts = 8U;              // one 32 B block holds one core's counter slot
+    constexpr uint32_t kCores = HcArch20Common::HC20_MAX_CORES;
+    AscendC::PipeBarrier<PIPE_ALL>();
+    const AscendC::TEventID evM2S = pipe->AllocEventID<AscendC::HardEvent::MTE2_S>();
+    const AscendC::TEventID evSM3 = pipe->AllocEventID<AscendC::HardEvent::S_MTE3>();
+    const AscendC::TEventID ev32 = pipe->AllocEventID<AscendC::HardEvent::MTE3_MTE2>();
+    const AscendC::TEventID evS2 = pipe->AllocEventID<AscendC::HardEvent::S_MTE2>();
+
+    const uint64_t ownOff = static_cast<uint64_t>(coreId) * kBlkInts;
+    AscendC::DataCopy(ubWorkspace, gmWorkspace[ownOff], static_cast<uint32_t>(kBlkInts));
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evM2S);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evM2S);
+    const int64_t curValue = static_cast<int64_t>(ubWorkspace.GetValue(0)) + 1;
+    ubWorkspace.SetValue(0, static_cast<int32_t>(curValue));
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(evSM3);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(evSM3);
+    AscendC::DataCopy(gmWorkspace[ownOff], ubWorkspace, static_cast<uint32_t>(kBlkInts));
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev32);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev32);
+
+    const bool isFirst = (curValue == 1);
+    while (true) {
+        AscendC::DataCopy(ubWorkspace, gmWorkspace, static_cast<uint32_t>(kCores * kBlkInts));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evM2S);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evM2S);
+        int64_t count = 0;
+        if (isFirst) {
+            // Mirror the legacy SoftSyncAll first-barrier handling: count own slot as 1 and re-publish it.
+            ubWorkspace.SetValue(static_cast<int32_t>(coreId * kBlkInts), 1);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(evSM3);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(evSM3);
+            AscendC::DataCopy(gmWorkspace[ownOff], ubWorkspace[coreId * kBlkInts],
+                              static_cast<uint32_t>(kBlkInts));
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev32);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev32);
+            count = 1;
+            for (uint32_t c = 0U; c < kCores; ++c) {
+                if (c != coreId) {
+                    count += static_cast<int64_t>(ubWorkspace.GetValue(static_cast<int32_t>(c * kBlkInts)));
+                }
+            }
+        } else {
+            for (uint32_t c = 0U; c < kCores; ++c) {
+                count += static_cast<int64_t>(ubWorkspace.GetValue(static_cast<int32_t>(c * kBlkInts)));
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(evS2);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(evS2);
+        if (count >= static_cast<int64_t>(kCores) * curValue) {
+            break;
+        }
+    }
+    pipe->ReleaseEventID<AscendC::HardEvent::MTE2_S>(evM2S);
+    pipe->ReleaseEventID<AscendC::HardEvent::S_MTE3>(evSM3);
+    pipe->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(ev32);
+    pipe->ReleaseEventID<AscendC::HardEvent::S_MTE2>(evS2);
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
+// Shared Arch20 implementation parameterized on the V2 nonlinearity variant:
+//   HalfV2 = false: default / fallback route -- exact fp32 Div(xNorm, 1+exp(-up)) V2 path (safe for all
+//                   generalization shapes, decode and small/medium batched shapes).
+//   HalfV2 = true : specialized large-M/prefill route -- half-precision Counter chain with FMA-refined
+//                   reciprocal + mixed vmla + double-buffered xn16 prefetch.
+// The kernel entry dispatches through two independent variant classes (TextGatedResidualArch20 /
+// TextGatedResidualArch20HalfV2) selected by TILING_KEY.
+class TextGatedResidualArch20Base {
 public:
-    __aicore__ inline void Init(
+    __aicore__ inline void InitBase(
         GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma,
         GM_ADDR mixed, GM_ADDR inject, GM_ADDR userWs,
         const TextGatedResidualArch20TilingData* tiling, AscendC::TPipe* pipe)
@@ -47,6 +121,7 @@ public:
         arenaF_ = arenaBuf_.Get<float>();
         gatherOffUb_ = gatherOffBuf_.Get<uint32_t>();
         syncUb_ = syncUbBuf_.Get<int32_t>();
+        gateChunkStaged_ = false;
 
         // Hard lifecycle rule: register ONE Matmul object unconditionally on ALL cores (incl. idle).
         const TCubeTiling* mmTiling = reinterpret_cast<const TCubeTiling*>(tiling_->mmTiling);
@@ -82,9 +157,18 @@ public:
                 static_cast<uint32_t>(HcArch20Common::PathBGatePartWaveBytes(tiling_->mTile) / sizeof(float));
 
             __gm__ uint8_t* wsBase = reinterpret_cast<__gm__ uint8_t*>(userWs);
-            wsBarrierGm_.SetGlobalBuffer(
-                reinterpret_cast<__gm__ int32_t*>(wsBase + HcArch20Common::PathBBarrierOffset()),
-                HcArch20Common::HC20_PATH_B_SYNC_INTS);
+            if (tiling_->barrierBufAddr != 0ULL) {
+                // Host tiling already encodes the slot offset: barrierBufAddr = pool.base + slot * 512 B.
+                // Do NOT add barrierSlot * 512 again here (double-offset bug: slot >= 32 escaped the 32 KB pool).
+                __gm__ uint8_t* barrierPtr = reinterpret_cast<__gm__ uint8_t*>(tiling_->barrierBufAddr);
+                wsBarrierGm_.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t*>(barrierPtr),
+                    HcArch20Common::HC20_PATH_B_SYNC_INTS);
+            } else {
+                wsBarrierGm_.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t*>(wsBase + HcArch20Common::PathBBarrierOffset()),
+                    HcArch20Common::HC20_PATH_B_SYNC_INTS);
+            }
             wsXnormBase_.SetGlobalBuffer(
                 reinterpret_cast<__gm__ half*>(wsBase + HcArch20Common::PathBXnormOffset()),
                 numWavesCap * xnormWaveStrideElems_);
@@ -96,9 +180,15 @@ public:
                     reinterpret_cast<__gm__ float*>(
                         wsBase + HcArch20Common::PathBGatePartOffset(tiling_->M, tiling_->mTile, tiling_->D, tiling_->R)),
                     numWavesCap * gatePartWaveStrideFloats_);
-                if (coreId_ == 0U) {
-                    const uint32_t maxWaveRows = (tiling_->M < tiling_->mTile) ? tiling_->M : tiling_->mTile;
-                    InitInjectGatherOffsets(gatherOffUb_, maxWaveRows, tiling_->C);
+                {
+                    const uint32_t gateRowsCap =
+                        (tiling_->M < HcArch20Common::HC20_M_SUPER_MAX) ? tiling_->M : HcArch20Common::HC20_M_SUPER_MAX;
+                    const uint32_t gateWaves = (gateRowsCap + tiling_->mTile - 1U) / tiling_->mTile;
+                    if (coreId_ < gateWaves) {
+                        const uint32_t maxWaveRows =
+                            (tiling_->M < tiling_->mTile) ? tiling_->M : tiling_->mTile;
+                        InitInjectGatherOffsets(gatherOffUb_, maxWaveRows, tiling_->C);
+                    }
                 }
             }
             return;
@@ -137,10 +227,11 @@ public:
         }
     }
 
-    __aicore__ inline void Process()
+    template <bool HalfV2>
+    __aicore__ inline void ProcessImpl()
     {
         if (tiling_->pathMode == HcArch20Common::HC20_PATH_B_NSPLIT) {
-            ProcessPathB();
+            ProcessPathB<HalfV2>();
         } else if (rowCount_ > 0U) {
             const uint32_t mTile = tiling_->mTile;
             for (uint32_t offset = 0U; offset < rowCount_; offset += mTile) {
@@ -154,6 +245,7 @@ public:
     }
 
 private:
+    template <bool HalfV2>
     __aicore__ inline void ProcessPathB()
     {
         const bool decodeUbDirect =
@@ -164,7 +256,7 @@ private:
         if (decodeUbDirect) {
             ProcessPathBDecodeUbDirect();
         } else {
-            ProcessPathBBatched();
+            ProcessPathBBatched<HalfV2>();
         }
     }
 
@@ -203,10 +295,10 @@ private:
         // ---- Phase 1: Streamed L1-resident w_down (<= 512 KB) + double-buffered A1 (MTE3||MTE1) + V1 SiLU + G3 ----
         {
             AscendC::LocalTensor<half> bStageUb = arenaF_[16384].ReinterpretCast<half>();
-            AscendC::LocalTensor<float> acc0Ub = arenaF_[32768];
-            AscendC::LocalTensor<float> accG3Ub = arenaF_[34816];
-            AscendC::LocalTensor<float> tmp1Ub = arenaF_[35072];
-            AscendC::LocalTensor<float> tmp2Ub = arenaF_[37120];
+            AscendC::LocalTensor<float> acc0Ub = arenaF_[33792];
+            AscendC::LocalTensor<float> accG3Ub = arenaF_[35840];
+            AscendC::LocalTensor<float> tmp1Ub = arenaF_[36096];
+            AscendC::LocalTensor<float> tmp2Ub = arenaF_[38144];
             AscendC::LocalTensor<half> downOut16Ub = cUb_[0].ReinterpretCast<half>();
 
             const uint32_t numKChunks = (D + kChunk - 1U) / kChunk;
@@ -220,37 +312,20 @@ private:
             // Pre-zero BOTH a1 slots once (64 KB) so padded rows [M, 16) stay 0 across all K-chunks.
             cube_.ZeroA1(bStageUb, 2U * mPad * kChunk);
 
-            // Stream core's ENTIRE w_down slice [rStart..+rCore, 0..D] into L1 b1Local_ with 1 single event pair!
+            // P66/P34: weight staging. weight_layout=1 uses the single packed GM->L1 load; standard ND streams
+            // 512B-aligned bulk GM->UB tiles + in-UB NZ reorder + large-block UB->L1 stores. The fused gate
+            // chunk (dedicated 32 KB L1 gate slot) is staged once here (blocking, small) before the pipelined
+            // w_down streaming.
+            if (g3FusedOneChunk) {
+                const uint32_t g3K0 = coreId_ * kChunk;
+                const uint32_t g3KActual = (D - g3K0 < kChunk) ? (D - g3K0) : kChunk;
+                cube_.StreamGateChunkNd(wGateGm_, bStageUb, 0U, C, g3K0, g3KActual, D,
+                                        HC20_PATH_B_L1_GATE_OFF, true);
+            }
             if (packedLayout) {
                 // weight_layout=1: the caller's prepacked down block for this core is already in NZ layout.
                 cube_.LoadPackedB(wDownGm_, static_cast<uint64_t>(rStart_) * D,
                                   static_cast<uint32_t>(rCore_) * D);
-            } else {
-                const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
-                                                    pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
-                const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
-                                                    pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>()};
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                uint32_t stageSlot = 0U;
-                for (uint32_t k0 = 0U; k0 < D; k0 += kChunk) {
-                    const uint32_t kActual = (D - k0 < kChunk) ? (D - k0) : kChunk;
-                    cube_.StageWeightSliceToB1AtStreamed(wDownGm_, bStageUb, k0 * rCore_, rStart_, rCore_,
-                                                         k0, kActual, D, evM23, evM32, stageSlot);
-                }
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[0]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[1]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                AscendC::PipeBarrier<PIPE_ALL>();
-            }
-
-            if (g3FusedOneChunk) {
-                const uint32_t g3K0 = coreId_ * kChunk;
-                const uint32_t g3KActual = (D - g3K0 < kChunk) ? (D - g3K0) : kChunk;
-                cube_.StageWeightSliceToB1At(wGateGm_, bStageUb, HC20_PATH_B_L1_GATE_OFF, 0U, C, g3K0, g3KActual, D);
             }
 
             const AscendC::TEventID evM31[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE1>(),
@@ -258,10 +333,32 @@ private:
             const AscendC::TEventID evM13[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE3>(),
                                                 pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE3>()};
 
+            // A3 (搬运与计算重叠), standard ND path: stream one w_down K-chunk per iteration asynchronously
+            // (512B-aligned bulk GM->UB + in-UB NZ reorder + contiguous UB->L1) and overlap chunk kc+1 staging
+            // (MTE2/V/MTE3) with chunk kc Cube G1 + V accumulation. L1 B regions are disjoint per K-chunk;
+            // evBReady/evBRel (MTE3->MTE1 ready + MTE1->MTE3 release) order each chunk's store before its
+            // Cube read and pair the double-buffered ready event exactly like the A1 slot protocol.
+            const bool pipeNd = !packedLayout;
+            HcCubeEngine::HcNdStreamCtx ndCtx;
+            AscendC::TEventID evBReady[2] = {static_cast<AscendC::TEventID>(0), static_cast<AscendC::TEventID>(0)};
+            AscendC::TEventID evBRel[2] = {static_cast<AscendC::TEventID>(0), static_cast<AscendC::TEventID>(0)};
+            if (pipeNd) {
+                evBReady[0] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE1>();
+                evBReady[1] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE1>();
+                evBRel[0] = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE3>();
+                evBRel[1] = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE3>();
+            }
+
             const uint32_t k0InitLen = (D < kChunk) ? D : kChunk;
             cube_.StageDecodeXnormChunkToA1SlotAsync(0U, xNormAllUb, M, 0U, k0InitLen, D);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(evM31[0]);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(evM13[1]);
+            if (pipeNd) {
+                cube_.BeginNdStream(ndCtx);
+                cube_.StageWeightDownChunkNd(wDownGm_, bStageUb, rStart_, rCore_, D, 0U, k0InitLen, ndCtx);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(evBReady[0]);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[1]);
+            }
 
             for (uint32_t kc = 0U; kc < numKChunks; ++kc) {
                 const uint32_t k0 = kc * kChunk;
@@ -275,9 +372,18 @@ private:
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evM13[nextSlot]);
                     cube_.StageDecodeXnormChunkToA1SlotAsync(nextSlot, xNormAllUb, M, nextK0, nextKActual, D);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(evM31[nextSlot]);
+                    if (pipeNd) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[nextSlot]);
+                        cube_.StageWeightDownChunkNd(wDownGm_, bStageUb, rStart_, rCore_, D, nextK0,
+                                                     nextKActual, ndCtx);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(evBReady[nextSlot]);
+                    }
                 }
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(evM31[slot]);
+                if (pipeNd) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(evBReady[slot]);
+                }
                 cube_.ComputeTileToUbNoBarrier(cUb_, slot, k0 * rCore_, M, rCore_, kActual);
                 const uint32_t g1Elems = mPad * rCore_;
                 if (kc == 0U) {
@@ -293,6 +399,19 @@ private:
                 } else {
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(evM13[slot]);
                 }
+                if (pipeNd) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[slot]);
+                }
+            }
+
+            if (pipeNd) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[0]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[1]);
+                cube_.EndNdStream(ndCtx);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE1>(evBReady[0]);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE1>(evBReady[1]);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE3>(evBRel[0]);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE3>(evBRel[1]);
             }
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evM13[0]);
@@ -310,7 +429,7 @@ private:
                     const uint32_t kActual = (D - k0 < kChunk) ? (D - k0) : kChunk;
                     cube_.StageDecodeXnormChunkToA1SlotAsync(0U, xNormAllUb, M, k0, kActual, D);
                     AscendC::PipeBarrier<PIPE_ALL>();
-                    cube_.StageWeightSliceToB1At(wGateGm_, bStageUb, 0U, 0U, C, k0, kActual, D);
+                    cube_.StreamGateChunkNd(wGateGm_, bStageUb, 0U, C, k0, kActual, D, 0U, true);
                     cube_.ComputeTileToUb(cUb_, M, C, kActual);
                     if (!g3HasAcc) {
                         VecCopyF32(accG3Ub, cUb_, mPad * 16U);
@@ -338,60 +457,91 @@ private:
         }
 
         // ---- Single Barrier (unconditional across all 8 cores) ----
-        AscendC::SyncAll(wsBarrierGm_, syncUb_, static_cast<int32_t>(HcArch20Common::HC20_MAX_CORES));
+        HcPersistentSyncAll(wsBarrierGm_, syncUb_, pipe_, coreId_);
         AscendC::PipeBarrier<PIPE_ALL>();
 
-        // ---- Phase 2: Streamed L1-resident w_up (<= 512 KB) + Load wsDownBase_ ONCE -> G2 + V2 -> mixedGm_ ----
+        // ---- Phase 2: L1-resident w_up (<= 512 KB) + Load wsDownBase_ ONCE -> G2 + V2 -> mixedGm_ ----
         {
             AscendC::LocalTensor<half> bStageUb = arenaF_[16384].ReinterpretCast<half>();
-            AscendC::LocalTensor<float> mixAccUb = arenaF_[32768];
-            AscendC::LocalTensor<float> upRowUb = arenaF_[33280];
-            AscendC::LocalTensor<float> xnF32Ub = arenaF_[33792];
-            AscendC::LocalTensor<float> tmpUb = arenaF_[34304];
-            AscendC::LocalTensor<half> out16Ub = arenaF_[34816].ReinterpretCast<half>();
+            AscendC::LocalTensor<float> mixAccUb = arenaF_[33792];
+            AscendC::LocalTensor<float> upRowUb = arenaF_[34304];
+            AscendC::LocalTensor<float> xnF32Ub = arenaF_[34816];
+            AscendC::LocalTensor<float> tmpUb = arenaF_[35328];
+            AscendC::LocalTensor<half> out16Ub = arenaF_[35840].ReinterpretCast<half>();
 
-            // Stream core's ENTIRE w_up slice into L1 b1Local_ with 1 single cross-tile ping-pong event pair!
-            if (packedLayout) {
+            // A3 (搬运与计算重叠) for standard ND: per (h0Sub, ch) slices are staged asynchronously (P66
+            // 512B-aligned bulk GM->UB + in-UB NZ reorder + large-block UB->L1) and slice i+1's staging
+            // overlaps slice i's Cube G2 + V2 (disjoint L1 B regions, MTE3_MTE1 ready event per slice).
+            const bool pipeNd = !packedLayout;
+            HcCubeEngine::HcNdStreamCtx ndCtx;
+            AscendC::TEventID evA21 = static_cast<AscendC::TEventID>(0);
+            AscendC::TEventID evBReady[2] = {static_cast<AscendC::TEventID>(0), static_cast<AscendC::TEventID>(0)};
+            AscendC::TEventID evBRel[2] = {static_cast<AscendC::TEventID>(0), static_cast<AscendC::TEventID>(0)};
+            const uint32_t numHSlices = (hCore_ + hTile - 1U) / hTile;
+            const uint32_t totalSlices = numHSlices * C;
+            if (pipeNd) {
+                evA21 = pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
+                evBReady[0] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE1>();
+                evBReady[1] = pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE1>();
+                evBRel[0] = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE3>();
+                evBRel[1] = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE3>();
+                // Async GM->L1 A1 load (wsDownBase_), ordered before the first G2 via MTE2_MTE1.
+                cube_.LoadNzToA1SlotAsync(0U, wsDownBase_, 0U, mPad, R);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evA21);
+                cube_.BeginNdStream(ndCtx);
+                cube_.StageWeightUpSliceNd(wUpGm_, bStageUb, hStart_, hCore_, hTile, H, R, 0U, 0U, ndCtx);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(evBReady[0]);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[1]);
+            } else {
                 // weight_layout=1: the caller's prepacked up block for this core is already in NZ layout.
                 cube_.LoadPackedB(wUpGm_, static_cast<uint64_t>(hStart_) * C * R,
                                   static_cast<uint32_t>(C) * hCore_ * R);
-            } else {
-                const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
-                                                    pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
-                const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
-                                                    pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>()};
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                uint32_t stageSlot = 0U;
-                for (uint32_t h0Sub = 0U; h0Sub < hCore_; h0Sub += hTile) {
-                    const uint32_t hActual = (hCore_ - h0Sub < hTile) ? (hCore_ - h0Sub) : hTile;
-                    for (uint32_t ch = 0U; ch < C; ++ch) {
-                        const uint32_t d0 = ch * H + hStart_ + h0Sub;
-                        const uint32_t b1Off = (ch * hCore_ + h0Sub) * R;
-                        cube_.StageWeightSliceToB1AtStreamed(wUpGm_, bStageUb, b1Off, d0, hActual, 0U, R, R,
-                                                             evM23, evM32, stageSlot);
-                    }
-                }
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[0]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[1]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
+                cube_.LoadNzToA1(wsDownBase_, 0U, mPad, R);
             }
 
-            cube_.LoadNzToA1(wsDownBase_, 0U, mPad, R);
-
+            uint32_t sliceIdx = 0U;
             for (uint32_t h0Sub = 0U; h0Sub < hCore_; h0Sub += hTile) {
                 const uint32_t hActual = (hCore_ - h0Sub < hTile) ? (hCore_ - h0Sub) : hTile;
-                for (uint32_t ch = 0U; ch < C; ++ch) {
+                for (uint32_t ch = 0U; ch < C; ++ch, ++sliceIdx) {
+                    if (pipeNd) {
+                        const uint32_t nextIdx = sliceIdx + 1U;
+                        if (nextIdx < totalSlices) {
+                            const uint32_t nextHSlice = nextIdx / C;
+                            const uint32_t nextCh = nextIdx % C;
+                            const uint32_t nextH0 = nextHSlice * hTile;
+                            const uint32_t slot = sliceIdx & 1U;
+                            const uint32_t nextSlot = slot ^ 1U;
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[nextSlot]);
+                            cube_.StageWeightUpSliceNd(wUpGm_, bStageUb, hStart_, hCore_, hTile, H, R,
+                                                      nextH0, nextCh, ndCtx);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(evBReady[nextSlot]);
+                        }
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(evBReady[sliceIdx & 1U]);
+                        if (sliceIdx == 0U) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evA21);
+                        }
+                    }
                     const uint32_t d0 = ch * H + hStart_ + h0Sub;
                     const uint32_t b1Off = (ch * hCore_ + h0Sub) * R;
                     cube_.ComputeTileToUbNoBarrier(cUb_, 0U, b1Off, M, hActual, R);
+                    if (pipeNd) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[sliceIdx & 1U]);
+                    }
                     RunV2DecodeUbDirectChannel(mixAccUb, cUb_, upRowUb, xNormAllUb, xnF32Ub, tmpUb,
                                                d0, M, hActual, D, (ch == 0U));
                 }
                 RunV2DecodeUbDirectStoreMixed(mixedGm_, mixAccUb, out16Ub, M, hStart_ + h0Sub, hActual, H, invC);
+            }
+
+            if (pipeNd) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[0]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(evBRel[1]);
+                cube_.EndNdStream(ndCtx);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE1>(evA21);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE1>(evBReady[0]);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE1>(evBReady[1]);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE3>(evBRel[0]);
+                pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE3>(evBRel[1]);
             }
         }
 
@@ -403,6 +553,7 @@ private:
 
     // Path B Batched / Prefill Sub-mode: super-waves of up to 1024 rows, collaborative V0, L1-resident B across waves,
     // double-buffered A1 GM->L1 prefetch in Phase 1, and MTE2+Cube+V2+MTE3 overlap in Phase 2.
+    template <bool HalfV2>
     __aicore__ inline void ProcessPathBBatched()
     {
         const uint32_t M = tiling_->M;
@@ -437,52 +588,39 @@ private:
 
             // ---- Barrier #1 (unconditional across all 8 cores) ----
             AscendC::PipeBarrier<PIPE_ALL>();
-            AscendC::SyncAll(wsBarrierGm_, syncUb_, static_cast<int32_t>(HcArch20Common::HC20_MAX_CORES));
+            HcPersistentSyncAll(wsBarrierGm_, syncUb_, pipe_, coreId_);
             AscendC::PipeBarrier<PIPE_ALL>();
 
             // ---- Phase 1: L1-resident w_down (<= 512 KB loaded ONCE) + double-buffered A1 prefetch + V1 SiLU + G3 ----
             {
                 AscendC::LocalTensor<half> bStageUb = arenaF_[0].ReinterpretCast<half>();
-                AscendC::LocalTensor<float> acc0Ub = arenaF_[16384];
-                AscendC::LocalTensor<float> accG3Ub = arenaF_[24576];
+                AscendC::LocalTensor<float> acc0Ub = arenaF_[17408];
+                AscendC::LocalTensor<float> accG3Ub = arenaF_[25600];
                 AscendC::LocalTensor<float> tmp1Ub = arenaF_[0];
                 AscendC::LocalTensor<float> tmp2Ub = arenaF_[8192];
                 const AscendC::LocalTensor<half> downOutSlots[2] = {
-                    arenaF_[25600].ReinterpretCast<half>(), arenaF_[29696].ReinterpretCast<half>()};
+                    arenaF_[26624].ReinterpretCast<half>(), arenaF_[30720].ReinterpretCast<half>()};
 
                 // Stage core's ENTIRE w_down slice [rStart..+rCore, 0..D] into L1 b1Local_ ONCE (cross-tile ping-pong).
                 if (packedLayout) {
                     cube_.LoadPackedB(wDownGm_, static_cast<uint64_t>(rStart_) * D,
                                       static_cast<uint32_t>(rCore_) * D);
                 } else {
-                    const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
-                                                        pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
-                    const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
-                                                        pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>()};
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                    uint32_t stageSlot = 0U;
-                    for (uint32_t k0 = 0U; k0 < D; k0 += kChunk) {
-                        const uint32_t kActual = (D - k0 < kChunk) ? (D - k0) : kChunk;
-                        cube_.StageWeightSliceToB1AtStreamed(wDownGm_, bStageUb, k0 * rCore_, rStart_, rCore_,
-                                                             k0, kActual, D, evM23, evM32, stageSlot);
-                    }
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[0]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[1]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                    AscendC::PipeBarrier<PIPE_ALL>();
+                    // P66/P34: 512B-aligned bulk GM->UB load + in-UB NZ reorder + large contiguous UB->L1 store.
+                    cube_.StreamWeightDownNd(wDownGm_, bStageUb, rStart_, rCore_, D, kChunk);
                 }
 
                 // If core owns exactly 1 G3 K-chunk (all D <= 8192 incl. Qwen4), stage w_gate chunk ONCE in L1 gate slot
-                // so G3 shares a1Local_ with G1 (zero second read of wsXnorm!).
+                // so G3 shares a1Local_ with G1 (zero second read of wsXnorm!). P34: the dedicated 32 KB L1 gate
+                // slot is never touched by w_down/w_up staging, so it is kept across super-waves and staged only once.
                 if (g3FusedOneChunk) {
-                    const uint32_t g3K0 = coreId_ * kChunk;
-                    const uint32_t g3KActual = (D - g3K0 < kChunk) ? (D - g3K0) : kChunk;
-                    cube_.StageWeightSliceToB1At(wGateGm_, bStageUb, HC20_PATH_B_L1_GATE_OFF,
-                                                 0U, C, g3K0, g3KActual, D);
+                    if (!gateChunkStaged_) {
+                        const uint32_t g3K0 = coreId_ * kChunk;
+                        const uint32_t g3KActual = (D - g3K0 < kChunk) ? (D - g3K0) : kChunk;
+                        cube_.StreamGateChunkNd(wGateGm_, bStageUb, 0U, C, g3K0, g3KActual, D,
+                                                HC20_PATH_B_L1_GATE_OFF, true);
+                        gateChunkStaged_ = true;
+                    }
                 } else if (g3ZeroCore) {
                     VecZeroF32(accG3Ub, mTile * 16U);
                     AscendC::PipeBarrier<PIPE_ALL>();
@@ -565,19 +703,15 @@ private:
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evM12[1]);
 
                     // V1 SiLU -> double-buffered downOutSlots[w & 1] -> async MTE3 store to wsDownWave!
+                    // Emit -SiLU(z) with z' = -down_raw*invC: fl(a*(-c)) == -fl(a*c) bit-exactly, so
+                    // z'/(1+exp(z')) == -SiLU(z). G2 then feeds -up straight into V2's Exp(-up) (no Muls(-1) pass).
                     const uint32_t dSlot = w & 1U;
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evDownM3V[dSlot]);
                     ZeroPaddedRowsF32Nz(acc0Ub, mWaveActual, mPad, rCore_);
                     const uint32_t siluTotal = mPad * rCore_;
-                    AscendC::Muls(tmp1Ub, acc0Ub, invC, siluTotal);
+                    AscendC::Muls(tmp1Ub, acc0Ub, -invC, siluTotal);
                     AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Muls(tmp2Ub, tmp1Ub, -1.0f, siluTotal);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mins(tmp2Ub, tmp2Ub, HC20_EXP_CLAMP, siluTotal);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Maxs(tmp2Ub, tmp2Ub, -HC20_EXP_CLAMP, siluTotal);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Exp(tmp2Ub, tmp2Ub, siluTotal);
+                    AscendC::Exp(tmp2Ub, tmp1Ub, siluTotal);
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Adds(tmp2Ub, tmp2Ub, 1.0f, siluTotal);
                     AscendC::PipeBarrier<PIPE_V>();
@@ -618,8 +752,8 @@ private:
                     for (uint32_t kc = coreId_; kc < numKChunks; kc += HcArch20Common::HC20_MAX_CORES, ++chunkIdx) {
                         const uint32_t k0 = kc * kChunk;
                         const uint32_t kActual = (D - k0 < kChunk) ? (D - k0) : kChunk;
-                        cube_.StageWeightSliceToB1At(wGateGm_, bStageUb, chunkIdx * 16U * kChunk,
-                                                     0U, C, k0, kActual, D);
+                        cube_.StreamGateChunkNd(wGateGm_, bStageUb, 0U, C, k0, kActual, D,
+                                                chunkIdx * 16U * kChunk, true);
                     }
                     for (uint32_t w = 0U; w < numWaves; ++w) {
                         const uint32_t mWaveActual =
@@ -653,7 +787,7 @@ private:
 
             // ---- Barrier #2 (unconditional across all 8 cores) ----
             AscendC::PipeBarrier<PIPE_ALL>();
-            AscendC::SyncAll(wsBarrierGm_, syncUb_, static_cast<int32_t>(HcArch20Common::HC20_MAX_CORES));
+            HcPersistentSyncAll(wsBarrierGm_, syncUb_, pipe_, coreId_);
             AscendC::PipeBarrier<PIPE_ALL>();
 
             // ---- Phase 2: L1-resident w_up (<= 512 KB loaded ONCE) + overlapped MTE2/Cube/V2/MTE3 -> mixedGm_ ----
@@ -665,119 +799,204 @@ private:
                     cube_.LoadPackedB(wUpGm_, static_cast<uint64_t>(hStart_) * C * R,
                                       static_cast<uint32_t>(C) * hCore_ * R);
                 } else {
-                    const AscendC::TEventID evM23[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>(),
-                                                        pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE3>()};
-                    const AscendC::TEventID evM32[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>(),
-                                                        pipe_->AllocEventID<AscendC::HardEvent::MTE3_MTE2>()};
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                    uint32_t stageSlot = 0U;
-                    for (uint32_t h0Sub = 0U; h0Sub < hCore_; h0Sub += hTile) {
-                        const uint32_t hActual = (hCore_ - h0Sub < hTile) ? (hCore_ - h0Sub) : hTile;
-                        for (uint32_t ch = 0U; ch < C; ++ch) {
-                            const uint32_t d0 = ch * H + hStart_ + h0Sub;
-                            const uint32_t b1Off = (ch * hCore_ + h0Sub) * R;
-                            cube_.StageWeightSliceToB1AtStreamed(wUpGm_, bStageUb, b1Off, d0, hActual, 0U, R, R,
-                                                                 evM23, evM32, stageSlot);
-                        }
-                    }
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[0]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE3>(evM23[1]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[0]);
-                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_MTE2>(evM32[1]);
-                    AscendC::PipeBarrier<PIPE_ALL>();
+                    // P66/P34: 512B-aligned bulk GM->UB load + in-UB NZ reorder + large-block UB->L1 store.
+                    cube_.StreamWeightUpNd(wUpGm_, bStageUb, hStart_, hCore_, hTile, C, H, R);
                 }
 
-                // Full 160 KB arenaF_ is now dedicated to single-pass 8192-float V2 + double-buffered outRow MTE3 store:
-                // xn16(16KB) + xnF32(32KB) + tmp(32KB) + mixAcc(32KB) + outNz(16KB) + outRow[2x16KB] = 160 KB exact!
-                AscendC::LocalTensor<half> xn16Ub = arenaF_[0].ReinterpretCast<half>();
-                AscendC::LocalTensor<float> xnF32Ub = arenaF_[4096];
-                AscendC::LocalTensor<float> tmpUb = arenaF_[12288];
-                AscendC::LocalTensor<float> mixAccUb = arenaF_[20480];
-                AscendC::LocalTensor<half> outNzUb = arenaF_[28672].ReinterpretCast<half>();
-                const AscendC::LocalTensor<half> outRowSlots[2] = {
-                    arenaF_[32768].ReinterpretCast<half>(), arenaF_[36864].ReinterpretCast<half>()};
+                if constexpr (HalfV2) {
+                    // 160 KB arenaF_: double-buffered xn16 (2x16KB) + half V2 buffers + mixAcc + store buffers.
+                    // upHalf doubles as the refinement scratch after Exp, freeing the tmp slot for xn16 prefetch.
+                    const AscendC::LocalTensor<half> xn16Slots[2] = {
+                        arenaF_[0].ReinterpretCast<half>(), arenaF_[4096].ReinterpretCast<half>()};
+                    AscendC::LocalTensor<half> upHalfUb = arenaF_[8192].ReinterpretCast<half>();
+                    AscendC::LocalTensor<half> expHalfUb = arenaF_[12288].ReinterpretCast<half>();
+                    AscendC::LocalTensor<half> sigHalfUb = arenaF_[16384].ReinterpretCast<half>();
+                    AscendC::LocalTensor<float> mixAccUb = arenaF_[20480];
+                    AscendC::LocalTensor<half> outNzUb = arenaF_[28672].ReinterpretCast<half>();
+                    const AscendC::LocalTensor<half> outRowSlots[2] = {
+                        arenaF_[32768].ReinterpretCast<half>(), arenaF_[36864].ReinterpretCast<half>()};
 
-                const AscendC::TEventID evM2V = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
-                const AscendC::TEventID evVM2 = pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>();
-                const AscendC::TEventID evA1M21 = pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
-                const AscendC::TEventID evA1M12 = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE2>();
-                const AscendC::TEventID evM3V[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>(),
-                                           pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>()};
-                const AscendC::TEventID evVM3[2] = {pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>(),
-                                           pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>()};
+                    const AscendC::TEventID evM2V[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>(),
+                                              pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>()};
+                    const AscendC::TEventID evVM2[2] = {pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>(),
+                                              pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>()};
+                    const AscendC::TEventID evA1M21 = pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
+                    const AscendC::TEventID evA1M12 = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE2>();
+                    const AscendC::TEventID evM3V[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>(),
+                                               pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>()};
+                    const AscendC::TEventID evVM3[2] = {pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>(),
+                                               pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>()};
 
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVM2);
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evM3V[0]);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evM3V[1]);
-
-                uint32_t outSlot = 0U;
-                for (uint32_t w = 0U; w < numWaves; ++w) {
-                    const uint32_t mWaveStart = mSuperStart + w * mTile;
-                    const uint32_t mWaveActual =
-                        (mSuperActual - w * mTile < mTile) ? (mSuperActual - w * mTile) : mTile;
-                    const uint32_t mPad = HcArch20Common::AlignUpU32(mWaveActual, 16U);
-                    const AscendC::GlobalTensor<half> wsXnormWave =
-                        wsXnormBase_[static_cast<uint64_t>(w) * xnormWaveStrideElems_];
-                    const AscendC::GlobalTensor<half> wsDownWave =
-                        wsDownBase_[static_cast<uint64_t>(w) * downWaveStrideElems_];
-
-                    // Load full wsDownWave [R/16, mPad, 16] into a1Slot 0 ONCE per wave (no PIPE_ALL so MTE3 overlaps!).
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
-                    cube_.LoadNzToA1SlotAsync(0U, wsDownWave, 0U, mPad, R);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
-
-                    for (uint32_t h0Sub = 0U; h0Sub < hCore_; h0Sub += hTile) {
-                        const uint32_t hActual = (hCore_ - h0Sub < hTile) ? (hCore_ - h0Sub) : hTile;
-                        for (uint32_t ch = 0U; ch < C; ++ch) {
-                            const uint32_t d0 = ch * H + hStart_ + h0Sub;
-                            const uint32_t b1Off = (ch * hCore_ + h0Sub) * R;
-                            // Issue MTE2 prefetch of wsXnormWave BEFORE Cube G2 so MTE2 runs in parallel with MTE1+MAC!
-                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2);
-                            AscendC::DataCopy(xn16Ub, wsXnormWave[static_cast<uint64_t>(d0) * mPad], mPad * hActual);
-                            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evM2V);
-
-                            cube_.ComputeTileToUbNoBarrier(cUb_, 0U, b1Off, mWaveActual, hActual, R);
-
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evM2V);
-                            RunV2SigmoidMixChannelDirect(mixAccUb, cUb_, xn16Ub, xnF32Ub, tmpUb,
-                                                         mWaveActual, mPad, hActual, (ch == 0U), evVM2);
-                        }
-                        RunV2StoreMixedPipelined(mixedGm_, mixAccUb, outNzUb, outRowSlots[outSlot],
-                                                 mWaveStart, mWaveActual, mPad, hStart_ + h0Sub, hActual, H, invC,
-                                                 evM3V[outSlot], evVM3[outSlot]);
-                        outSlot ^= 1U;
-                    }
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVM2[0]);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVM2[1]);
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evM3V[0]);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evM3V[1]);
+
+                    uint32_t outSlot = 0U;
+                    uint32_t inSlot = 0U;
+                    for (uint32_t w = 0U; w < numWaves; ++w) {
+                        const uint32_t mWaveStart = mSuperStart + w * mTile;
+                        const uint32_t mWaveActual =
+                            (mSuperActual - w * mTile < mTile) ? (mSuperActual - w * mTile) : mTile;
+                        const uint32_t mPad = HcArch20Common::AlignUpU32(mWaveActual, 16U);
+                        const AscendC::GlobalTensor<half> wsXnormWave =
+                            wsXnormBase_[static_cast<uint64_t>(w) * xnormWaveStrideElems_];
+                        const AscendC::GlobalTensor<half> wsDownWave =
+                            wsDownBase_[static_cast<uint64_t>(w) * downWaveStrideElems_];
+
+                        // Load full wsDownWave [R/16, mPad, 16] into a1Slot 0 ONCE per wave (no PIPE_ALL so MTE3 overlaps!).
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                        cube_.LoadNzToA1SlotAsync(0U, wsDownWave, 0U, mPad, R);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
+
+                        for (uint32_t h0Sub = 0U; h0Sub < hCore_; h0Sub += hTile) {
+                            const uint32_t hActual = (hCore_ - h0Sub < hTile) ? (hCore_ - h0Sub) : hTile;
+                            // outNzUb is free during the channel loop: fill it with 1.0h once for the FMA refinement.
+                            AscendC::Duplicate(outNzUb, static_cast<half>(1.0f), mPad * hActual);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            for (uint32_t ch = 0U; ch < C; ++ch) {
+                                const uint32_t d0 = ch * H + hStart_ + h0Sub;
+                                const uint32_t b1Off = (ch * hCore_ + h0Sub) * R;
+                                // Issue MTE2 prefetch of wsXnormWave BEFORE Cube G2 so MTE2 runs in parallel with MTE1+MAC!
+                                // Double-buffered xn16 slot lets the next channel's MTE2 overlap this tile's V2 tail.
+                                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2[inSlot]);
+                                AscendC::DataCopy(xn16Slots[inSlot], wsXnormWave[static_cast<uint64_t>(d0) * mPad],
+                                                  mPad * hActual);
+                                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evM2V[inSlot]);
+
+                                cube_.ComputeTileToUbNoBarrier(cUb_, 0U, b1Off, mWaveActual, hActual, R);
+
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evM2V[inSlot]);
+                                RunV2SigmoidMixChannelDirectHalf(mixAccUb, cUb_, xn16Slots[inSlot], upHalfUb, expHalfUb,
+                                                             sigHalfUb, outNzUb, mWaveActual, mPad, hActual,
+                                                             (ch == 0U), evVM2[inSlot]);
+                                inSlot ^= 1U;
+                            }
+                            RunV2StoreMixedPipelined(mixedGm_, mixAccUb, outNzUb, outRowSlots[outSlot],
+                                                     mWaveStart, mWaveActual, mPad, hStart_ + h0Sub, hActual, H, invC,
+                                                     evM3V[outSlot], evVM3[outSlot]);
+                            outSlot ^= 1U;
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    }
+
+                    // Drain all strictly paired events before Core 0 G3 reduce / next super-wave.
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2[0]);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2[1]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[0]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[1]);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(evM2V[0]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(evM2V[1]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(evVM2[0]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(evVM2[1]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(evM3V[0]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(evM3V[1]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(evVM3[0]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(evVM3[1]);
+                } else {
+                    // Full 160 KB arenaF_ is now dedicated to single-pass 8192-float V2 + double-buffered outRow MTE3 store:
+                    // xn16(16KB) + xnF32(32KB) + tmp(32KB) + mixAcc(32KB) + outNz(16KB) + outRow[2x16KB] = 160 KB exact!
+                    AscendC::LocalTensor<half> xn16Ub = arenaF_[0].ReinterpretCast<half>();
+                    AscendC::LocalTensor<float> xnF32Ub = arenaF_[4096];
+                    AscendC::LocalTensor<float> tmpUb = arenaF_[12288];
+                    AscendC::LocalTensor<float> mixAccUb = arenaF_[20480];
+                    AscendC::LocalTensor<half> outNzUb = arenaF_[28672].ReinterpretCast<half>();
+                    const AscendC::LocalTensor<half> outRowSlots[2] = {
+                        arenaF_[32768].ReinterpretCast<half>(), arenaF_[36864].ReinterpretCast<half>()};
+
+                    const AscendC::TEventID evM2V = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
+                    const AscendC::TEventID evVM2 = pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>();
+                    const AscendC::TEventID evA1M21 = pipe_->AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
+                    const AscendC::TEventID evA1M12 = pipe_->AllocEventID<AscendC::HardEvent::MTE1_MTE2>();
+                    const AscendC::TEventID evM3V[2] = {pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>(),
+                                               pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>()};
+                    const AscendC::TEventID evVM3[2] = {pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>(),
+                                               pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>()};
+
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVM2);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evM3V[0]);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evM3V[1]);
+
+                    uint32_t outSlot = 0U;
+                    for (uint32_t w = 0U; w < numWaves; ++w) {
+                        const uint32_t mWaveStart = mSuperStart + w * mTile;
+                        const uint32_t mWaveActual =
+                            (mSuperActual - w * mTile < mTile) ? (mSuperActual - w * mTile) : mTile;
+                        const uint32_t mPad = HcArch20Common::AlignUpU32(mWaveActual, 16U);
+                        const AscendC::GlobalTensor<half> wsXnormWave =
+                            wsXnormBase_[static_cast<uint64_t>(w) * xnormWaveStrideElems_];
+                        const AscendC::GlobalTensor<half> wsDownWave =
+                            wsDownBase_[static_cast<uint64_t>(w) * downWaveStrideElems_];
+
+                        // Load full wsDownWave [R/16, mPad, 16] into a1Slot 0 ONCE per wave (no PIPE_ALL so MTE3 overlaps!).
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                        cube_.LoadNzToA1SlotAsync(0U, wsDownWave, 0U, mPad, R);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
+
+                        for (uint32_t h0Sub = 0U; h0Sub < hCore_; h0Sub += hTile) {
+                            const uint32_t hActual = (hCore_ - h0Sub < hTile) ? (hCore_ - h0Sub) : hTile;
+                            for (uint32_t ch = 0U; ch < C; ++ch) {
+                                const uint32_t d0 = ch * H + hStart_ + h0Sub;
+                                const uint32_t b1Off = (ch * hCore_ + h0Sub) * R;
+                                // Issue MTE2 prefetch of wsXnormWave BEFORE Cube G2 so MTE2 runs in parallel with MTE1+MAC!
+                                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2);
+                                AscendC::DataCopy(xn16Ub, wsXnormWave[static_cast<uint64_t>(d0) * mPad], mPad * hActual);
+                                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evM2V);
+
+                                cube_.ComputeTileToUbNoBarrier(cUb_, 0U, b1Off, mWaveActual, hActual, R);
+
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evM2V);
+                                RunV2SigmoidMixChannelDirectF32(mixAccUb, cUb_, xn16Ub, xnF32Ub, tmpUb,
+                                                             mWaveActual, mPad, hActual, (ch == 0U), evVM2);
+                            }
+                            RunV2StoreMixedPipelined(mixedGm_, mixAccUb, outNzUb, outRowSlots[outSlot],
+                                                     mWaveStart, mWaveActual, mPad, hStart_ + h0Sub, hActual, H, invC,
+                                                     evM3V[outSlot], evVM3[outSlot]);
+                            outSlot ^= 1U;
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    }
+
+                    // Drain all strictly paired events before Core 0 G3 reduce / next super-wave.
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[0]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[1]);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(evM2V);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(evVM2);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(evM3V[0]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(evM3V[1]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(evVM3[0]);
+                    pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(evVM3[1]);
                 }
-
-                // Drain all strictly paired events before Core 0 G3 reduce / next super-wave.
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVM2);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[0]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evM3V[1]);
-                AscendC::PipeBarrier<PIPE_ALL>();
-
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(evM2V);
-                pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(evVM2);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_MTE1>(evA1M21);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE1_MTE2>(evA1M12);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(evM3V[0]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(evM3V[1]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(evVM3[0]);
-                pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(evVM3[1]);
             }
 
-            // Core 0 ONLY: deterministic 0..7 reduction of ws_gate_part -> injectGm_ for all waves in super-wave.
-            if (tiling_->useCombine != 0U && coreId_ == 0U) {
+            // Distributed deterministic 0..7 reduction of ws_gate_part -> injectGm_ for all waves in the
+            // super-wave (fixed per-wave reduction order preserved). Waves whose pack size leaves a
+            // sub-32B scalar tail are kept on core 0 to preserve the single-writer tail guarantee.
+            if (tiling_->useCombine != 0U) {
                 for (uint32_t w = 0U; w < numWaves; ++w) {
                     const uint32_t mWaveStart = mSuperStart + w * mTile;
                     const uint32_t mWaveActual =
                         (mSuperActual - w * mTile < mTile) ? (mSuperActual - w * mTile) : mTile;
+                    const bool tailWave = ((mWaveActual * C) % 16U) != 0U;
+                    const uint32_t owner = tailWave ? 0U : (w % HcArch20Common::HC20_MAX_CORES);
+                    if (owner != coreId_) {
+                        continue;
+                    }
                     const uint32_t mPad = HcArch20Common::AlignUpU32(mWaveActual, 16U);
                     ReduceGatePartAndRunV1Inject(w, mWaveStart, mWaveActual, mPad, C, invC);
                 }
@@ -787,7 +1006,7 @@ private:
             // before the next super-wave's Collaborative V0 overwrites wsXnormBase_.
             if (mSuperStart + mSuperActual < M) {
                 AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::SyncAll(wsBarrierGm_, syncUb_, static_cast<int32_t>(HcArch20Common::HC20_MAX_CORES));
+                HcPersistentSyncAll(wsBarrierGm_, syncUb_, pipe_, coreId_);
                 AscendC::PipeBarrier<PIPE_ALL>();
             }
         }
@@ -1014,6 +1233,7 @@ private:
     AscendC::LocalTensor<float> arenaF_;
     AscendC::LocalTensor<uint32_t> gatherOffUb_;
     AscendC::LocalTensor<int32_t> syncUb_;
+    bool gateChunkStaged_ = false;
 
     AscendC::GlobalTensor<half> xGm_;
     AscendC::GlobalTensor<half> wDownGm_;
@@ -1032,12 +1252,58 @@ private:
     HcCubeEngine cube_;
 };
 
+// Default variant class (TILING_KEY 0): exact fp32 V2 path, keeping baseline-safe behavior for
+// generic / decode / small-medium batched shapes and all Path A shapes.
+class TextGatedResidualArch20 : public TextGatedResidualArch20Base {
+public:
+    __aicore__ inline void Init(
+        GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma,
+        GM_ADDR mixed, GM_ADDR inject, GM_ADDR userWs,
+        const TextGatedResidualArch20TilingData* tiling, AscendC::TPipe* pipe)
+    {
+        InitBase(x, wDown, wUp, wGate, gamma, mixed, inject, userWs, tiling, pipe);
+    }
+
+    __aicore__ inline void Process()
+    {
+        ProcessImpl<false>();
+    }
+};
+
+// Specialized large-M / prefill variant class (TILING_KEY 1): half-precision Counter V2 chain
+// with FMA-refined reciprocal + mixed vmla and double-buffered xn16 prefetch.
+class TextGatedResidualArch20HalfV2 : public TextGatedResidualArch20Base {
+public:
+    __aicore__ inline void Init(
+        GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma,
+        GM_ADDR mixed, GM_ADDR inject, GM_ADDR userWs,
+        const TextGatedResidualArch20TilingData* tiling, AscendC::TPipe* pipe)
+    {
+        InitBase(x, wDown, wUp, wGate, gamma, mixed, inject, userWs, tiling, pipe);
+    }
+
+    __aicore__ inline void Process()
+    {
+        ProcessImpl<true>();
+    }
+};
+
 __aicore__ inline void RunTextGatedResidualArch20(
     GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma,
     GM_ADDR mixed, GM_ADDR inject, GM_ADDR userWs,
     const TextGatedResidualArch20TilingData* tiling, AscendC::TPipe* pipe)
 {
     TextGatedResidualArch20 op;
+    op.Init(x, wDown, wUp, wGate, gamma, mixed, inject, userWs, tiling, pipe);
+    op.Process();
+}
+
+__aicore__ inline void RunTextGatedResidualArch20HalfV2(
+    GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma,
+    GM_ADDR mixed, GM_ADDR inject, GM_ADDR userWs,
+    const TextGatedResidualArch20TilingData* tiling, AscendC::TPipe* pipe)
+{
+    TextGatedResidualArch20HalfV2 op;
     op.Init(x, wDown, wUp, wGate, gamma, mixed, inject, userWs, tiling, pipe);
     op.Process();
 }

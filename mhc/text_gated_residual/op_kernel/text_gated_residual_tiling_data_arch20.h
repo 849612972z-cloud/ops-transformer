@@ -44,14 +44,22 @@ struct TextGatedResidualArch20TilingData {
     uint32_t reserved0 = 0;
     float eps = 0.0f;
     alignas(8) uint8_t mmTiling[sizeof(AscendC::tiling::TCubeTiling)] = {};
+    // Persistent device-side Path B SyncAll barrier area. Allocated once per device by host tiling and
+    // reused across launches (uniform-increment software barrier), so the host no longer clears a per-call
+    // workspace barrier with aclrtMemsetAsync. Host tiling always populates it for Path B.
+    alignas(8) uint64_t barrierBufAddr = 0ULL;
+    uint32_t barrierSlot = 0u;
+    uint32_t barrierReserved = 0u;
 };
 
 static_assert(offsetof(TextGatedResidualArch20TilingData, M) == 0, "M offset");
 static_assert(offsetof(TextGatedResidualArch20TilingData, reserved0) == 48, "reserved0 offset");
 static_assert(offsetof(TextGatedResidualArch20TilingData, eps) == 52, "eps offset");
 static_assert(offsetof(TextGatedResidualArch20TilingData, mmTiling) == 56, "mmTiling must be 8-byte aligned at 56");
-static_assert(sizeof(TextGatedResidualArch20TilingData) == 56 + sizeof(AscendC::tiling::TCubeTiling),
+static_assert(sizeof(TextGatedResidualArch20TilingData) == 56 + sizeof(AscendC::tiling::TCubeTiling) + 16,
               "unexpected padding in TextGatedResidualArch20TilingData");
+static_assert(offsetof(TextGatedResidualArch20TilingData, barrierBufAddr) == 56 + sizeof(AscendC::tiling::TCubeTiling),
+              "barrierBufAddr must directly follow mmTiling");
 static_assert(alignof(TextGatedResidualArch20TilingData) == 8, "struct alignment must be 8");
 
 namespace HcArch20Common {
