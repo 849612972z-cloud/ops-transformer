@@ -519,7 +519,7 @@ A8C8 的 `residualBlockMode=1` 要求显式 count 只统计可见完整块；Met
 - <term>Atlas推理系列产品</term>（Ascend310P，8核）仅支持FP16主算子的非量化Metadata：`quantType=0`；`quantType=7`（INT8）在310P上直接返回`ACLNN_ERR_PARAM_INVALID`。
 - 模式A（逐query）：`blockShape=[1,4]`、`maskType=1`、`residualBlockMode=1`；每个有效query token视为一个虚拟请求（`B_eff=T`），`cuSeqLengthsQOptional`按`arange(T+1)`给出。
 - 模式B（Union Prefill）：`blockShape=[8,4]`、`maskType=3`、`residualBlockMode=0`；实际组数`G=ΣceilDiv(qEffectiveLen_i, 8)`，要求`0 < G <= sparseBlockIdx`第二维（容量）。
-- 规模约束：`B≤32`、`T≤1024`、`G≤128`、`numKvHeads∈{1,2}`，分页KV的页大小`B_kv∈{64,128}`；消费者核数为8（`aic_core_num=8`），`fdActiveCoreNum`及decode/combine有效槽位不超过8。
+- 规模约束：模式A的虚拟请求数 `B_eff≤1024`，query 存储行数 `T≤1024`。模式B按 `B≤32`、`T≤1024` 使用。真实 Union 组数 `G = Σ ceil(q_i / 8)` 按请求分别取整，最大为 156，稀疏输入的组维容量须覆盖实际 G。两种模式均要求 `numKvHeads∈{1,2}`，分页KV的页大小为 `B_kv∈{64,128}`，`fdActiveCoreNum` 及 decode/combine 有效槽位不超过8。
 - 输出仍为v8 `INT32[1024]`（magic `0x5341534D`、version 8、used size 272 words）；310P只使用前8个decode/combine槽位，保留区272..1023保持全0。
 <!-- end id18 -->
 

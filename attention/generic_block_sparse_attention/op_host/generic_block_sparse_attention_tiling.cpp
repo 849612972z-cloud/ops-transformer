@@ -140,8 +140,8 @@ constexpr uint32_t GBSA_ARCH20_HEAD_DIM = 256U;
 constexpr uint32_t GBSA_ARCH20_BLOCK_Y = 4U;
 constexpr uint32_t GBSA_ARCH20_KV_TILE = 512U;
 constexpr uint32_t GBSA_ARCH20_Q_TILE = 16U;
-constexpr uint32_t GBSA_ARCH20_MAX_BATCH = 32U;
 constexpr uint32_t GBSA_ARCH20_MAX_Q_TOKENS = 1024U;
+constexpr uint32_t GBSA_ARCH20_MAX_UNION_BATCH = 32U;
 constexpr uint32_t GBSA_ARCH20_MAX_KV_HEADS = 2U;
 constexpr uint32_t GBSA_ARCH20_MAX_GROUP_SIZE = 16U;
 constexpr uint32_t GBSA_ARCH20_ZERO_SCRATCH_BYTES = 32U * 1024U;
@@ -1620,6 +1620,24 @@ ge::graphStatus GBSATiling::CheckArch20Config(gert::TilingContext* context)
                 static_cast<long long>(maskType_));
         return ge::GRAPH_FAILED;
     }
+    if (blockSize_ != 64U && blockSize_ != 128U) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA page size must be 64 or 128, got %u.", blockSize_);
+        return ge::GRAPH_FAILED;
+    }
+    if (kvHeads_ > GBSA_ARCH20_MAX_KV_HEADS) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA supports at most %u KV heads, got %u.",
+                GBSA_ARCH20_MAX_KV_HEADS, kvHeads_);
+        return ge::GRAPH_FAILED;
+    }
+    if (groupSize_ == 0U || groupSize_ > GBSA_ARCH20_MAX_GROUP_SIZE) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires 1 <= groupSize <= %u, got %u.",
+                GBSA_ARCH20_MAX_GROUP_SIZE, groupSize_);
+        return ge::GRAPH_FAILED;
+    }
+    if (isConsistentTopk_) {
+        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires is_consistent_topk=false.");
+        return ge::GRAPH_FAILED;
+    }
     if (maskType_ == GBSA_MASK_TYPE_UNION) {
         // Mode B: union group of 8 query tokens, exactMask bitmap, no residual
         // and no Flash-Decoding (combineTaskNum must be 0).
@@ -1636,9 +1654,13 @@ ge::graphStatus GBSATiling::CheckArch20Config(gert::TilingContext* context)
             OP_LOGE(context->GetNodeName(), "Ascend310P GBSA union mode requires atten_mask (exactMask bitmap).");
             return ge::GRAPH_FAILED;
         }
-        if (qBlockNum_ > GBSA_ARCH20_MAX_Q_TOKENS) {
-            OP_LOGE(context->GetNodeName(), "Ascend310P GBSA union group capacity must be <= %u, got %u.",
-                    GBSA_ARCH20_MAX_Q_TOKENS, qBlockNum_);
+        if (batch_ > GBSA_ARCH20_MAX_UNION_BATCH || totalQTokens_ > GBSA_ARCH20_MAX_Q_TOKENS ||
+            qBlockNum_ > GBSA_ARCH20_MAX_Q_TOKENS) {
+            OP_LOGE(context->GetNodeName(),
+                    "Ascend310P GBSA union requires B <= %u and query rows and group capacity <= %u "
+                    "(got batch=%u, qBlocks=%u, tokens=%llu).",
+                    GBSA_ARCH20_MAX_UNION_BATCH, GBSA_ARCH20_MAX_Q_TOKENS, batch_, qBlockNum_,
+                    static_cast<unsigned long long>(totalQTokens_));
             return ge::GRAPH_FAILED;
         }
         fdStaticEnabled_ = false;
@@ -1649,30 +1671,14 @@ ge::graphStatus GBSATiling::CheckArch20Config(gert::TilingContext* context)
                 GBSA_ARCH20_BLOCK_Y, blockShapeX_, blockShapeY_);
         return ge::GRAPH_FAILED;
     }
-    if (blockSize_ != 64U && blockSize_ != 128U) {
-        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA page size must be 64 or 128, got %u.", blockSize_);
-        return ge::GRAPH_FAILED;
-    }
-    if (batch_ > GBSA_ARCH20_MAX_BATCH || totalQTokens_ > GBSA_ARCH20_MAX_Q_TOKENS ||
+    // With one virtual request per query, TND has T + 1 offsets and T KV
+    // page-table rows. The scheduler and kernel address those rows by index.
+    if (batch_ > GBSA_ARCH20_MAX_Q_TOKENS || totalQTokens_ > GBSA_ARCH20_MAX_Q_TOKENS ||
         qBlockNum_ > GBSA_ARCH20_MAX_Q_TOKENS) {
         OP_LOGE(context->GetNodeName(),
                 "Ascend310P GBSA requires batch <= %u and T <= %u blocks (got batch=%u, qBlocks=%u, tokens=%llu).",
-                GBSA_ARCH20_MAX_BATCH, GBSA_ARCH20_MAX_Q_TOKENS, batch_, qBlockNum_,
+                GBSA_ARCH20_MAX_Q_TOKENS, GBSA_ARCH20_MAX_Q_TOKENS, batch_, qBlockNum_,
                 static_cast<unsigned long long>(totalQTokens_));
-        return ge::GRAPH_FAILED;
-    }
-    if (kvHeads_ > GBSA_ARCH20_MAX_KV_HEADS) {
-        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA supports at most %u KV heads, got %u.",
-                GBSA_ARCH20_MAX_KV_HEADS, kvHeads_);
-        return ge::GRAPH_FAILED;
-    }
-    if (groupSize_ == 0U || groupSize_ > GBSA_ARCH20_MAX_GROUP_SIZE) {
-        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires 1 <= groupSize <= %u, got %u.",
-                GBSA_ARCH20_MAX_GROUP_SIZE, groupSize_);
-        return ge::GRAPH_FAILED;
-    }
-    if (isConsistentTopk_) {
-        OP_LOGE(context->GetNodeName(), "Ascend310P GBSA requires is_consistent_topk=false.");
         return ge::GRAPH_FAILED;
     }
     // Same split-K gate as the arch22 FP16 path: sparse topK below 12 keeps the

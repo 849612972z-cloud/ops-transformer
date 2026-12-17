@@ -71,11 +71,11 @@ public:
         cube_.Register();
 
         if (!metaValid) {
-            // Fail closed on a metadata/tiling mismatch: no stores, but keep the
-            // Matmul registration balanced so the kernel exits instead of timing out.
+            // A metadata/tiling mismatch must fail the device task; silently returning
+            // would expose stale output. Keep Matmul registration balanced before trap.
             cube_.Finish();
             GbsaArch20Sync::StageBarrier();
-            return;
+            trap();
         }
         const uint32_t totalTaskNum = static_cast<uint32_t>(meta->saTotalTaskNum);
         if (coreIdx < totalTaskNum) {

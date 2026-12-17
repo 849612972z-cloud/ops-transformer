@@ -1034,6 +1034,40 @@ TEST_F(GenericBlockSparseAttentionMetadataSchedulerTest, Mxfp8Q64FdUsesKv256Work
     }
 }
 
+TEST_F(GenericBlockSparseAttentionMetadataSchedulerTest, Arch20ModeAMapsEachVirtualRequest)
+{
+    for (int64_t rows : {31, 32, 33, 48, 64, 128, 1024}) {
+        ScheduleInput input;
+        input.batchSize = rows;
+        input.numQHeads = 16;
+        input.numKvHeads = 2;
+        input.maxQSeqLen = 1;
+        input.headDim = 256;
+        input.blockShapeX = 1;
+        input.blockShapeY = 4;
+        input.blockIndexStride = 512;
+        input.qBlockStorageNum = rows;
+        input.isPackedGQA = PACKED_GQA;
+        input.aicCoreNum = ARCH20_LAUNCH_BLOCK_DIM;
+        input.qSeqLens.assign(rows, 1);
+        input.validBlockNums.assign(rows * input.numKvHeads, 512);
+
+        ScheduleResult result;
+        ASSERT_EQ(BuildSchedule(input, result), BSAScheduleStatus::BSA_SUCCESS) << rows;
+        ASSERT_EQ(result.saTotalTaskNum, rows * input.numKvHeads);
+        for (int64_t row = 0; row < rows; ++row) {
+            for (int64_t head = 0; head < input.numKvHeads; ++head) {
+                TaskInfo task;
+                const int64_t taskIdx = row * input.numKvHeads + head;
+                ASSERT_EQ(DecodeTask(input, result, taskIdx, task), BSAScheduleStatus::BSA_SUCCESS);
+                EXPECT_EQ(task.batchIdx, row);
+                EXPECT_EQ(task.kvHeadIdx, head);
+                EXPECT_EQ(task.qTokenInBatch, 0);
+            }
+        }
+    }
+}
+
 // GBSA Stage-4 fix: the Ascend310P consumer launches
 // CalcTschBlockDim(GetCoreNumAiv()=7, GetCoreNumAic()=8, aiv=7) = 7 fuse blocks,
 // so the AICPU producer must schedule at most 7 active FD cores. The metadata host

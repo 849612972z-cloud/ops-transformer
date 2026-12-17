@@ -530,7 +530,7 @@ aclnnStatus aclnnGenericBlockSparseAttentionMetadata(
 - <term>Atlas inference products</term> (Ascend310P, 8 cores) support metadata for the FP16 main operator only: `quantType=0`. `quantType=7` (INT8) returns `ACLNN_ERR_PARAM_INVALID` on 310P.
 - Mode A (per-query): `blockShape=[1,4]`, `maskType=1`, `residualBlockMode=1`. Each effective query token is treated as one virtual request (`B_eff=T`), and `cuSeqLengthsQOptional` is `arange(T+1)`.
 - Mode B (Union Prefill): `blockShape=[8,4]`, `maskType=3`, `residualBlockMode=0`. The actual group count is `G=sum(ceilDiv(qEffectiveLen_i, 8))`, and `0 < G <= dim1` of `sparseBlockIdx` (capacity) is required.
-- Scale limits: `B<=32`, `T<=1024`, `G<=128`, `numKvHeads` in {1,2}, and a paged-KV page size `B_kv` in {64,128}. The consumer core count is 8 (`aic_core_num=8`); `fdActiveCoreNum` and the valid decode/combine slots must not exceed 8.
+- Mode A allows up to 1024 virtual requests and 1024 stored query rows. Mode B allows up to 32 requests and 1024 query rows. Compute the actual number of Union groups as `G = sum(ceil(q_i / 8))`, rounding each request separately. This can reach 156. The sparse group dimension must cover the actual number of groups. Both modes require one or two KV heads, 64- or 128-token KV pages and at most eight active FD cores and valid decode/combine slots.
 - The output remains the v8 `INT32[1024]` layout (magic `0x5341534D`, version 8, used size 272 words). 310P uses only the first 8 decode/combine slots, and reserved words 272..1023 stay zero.
 <!-- end id18 -->
 
