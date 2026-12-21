@@ -20,6 +20,8 @@
 #include <cstring>
 #include <limits>
 #include <initializer_list>
+#include <dlfcn.h>
+#include <mutex>
 #include <register/op_impl_registry.h>
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling/tiling_api.h"
@@ -30,6 +32,160 @@ constexpr int64_t HC_WEIGHT_RANK = 2;
 constexpr int64_t HC_FEATURE_DIM = 2;
 constexpr int64_t HC_DTYPE_BF16 = 2;
 constexpr int64_t HC_WORKSPACE_ALIGN_PADDING = 15;
+// Persistent device-side SyncAll flag pool (DAV_2002 Path B). 64 slots x 512 B; allocated and zeroed once
+// per device via the CANN runtime resolved lazily (liboptiling does not link ascendcl directly). Each tiling
+// instance takes one slot; counters only ever increase uniformly by 1 per barrier across all 8 cores, so the
+// slots never need to be cleared again after the one-time zero.
+constexpr uint32_t TGR_BARRIER_SLOTS = 64U;
+constexpr uint64_t TGR_BARRIER_SLOT_BYTES = 512ULL;
+constexpr uint32_t TGR_BARRIER_MAX_DEVICES = 32U;
+using TgrAclrtMallocFn = int (*)(void**, size_t, int);
+using TgrAclrtMemsetFn = int (*)(void*, size_t, int32_t, size_t);
+using TgrAclrtGetDeviceFn = int (*)(int32_t*);
+struct TgrBarrierPool {
+    void* base = nullptr;
+    uint32_t nextSlot = 0U;
+};
+TgrBarrierPool g_tgrBarrierPools[TGR_BARRIER_MAX_DEVICES];
+std::mutex g_tgrBarrierPoolMutex;
+
+template <typename Fn>
+Fn TgrResolveAclSymbol(const char* name)
+{
+    static void* handle = []() -> void* {
+        void* h = dlopen("libascendcl.so", RTLD_LAZY | RTLD_NOLOAD);
+        if (h == nullptr) {
+            h = dlopen("libascendcl.so", RTLD_LAZY | RTLD_GLOBAL);
+        }
+        return h;
+    }();
+    if (handle == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<Fn>(dlsym(handle, name));
+}
+
+// Resolve the three ACL runtime entry points once per process instead of dlsym-ing them on
+// every tiling call (tiling runs once per distinct config/launch on the host critical path).
+struct TgrAclrtFns {
+    TgrAclrtGetDeviceFn getDev = nullptr;
+    TgrAclrtMallocFn mallocFn = nullptr;
+    TgrAclrtMemsetFn memsetFn = nullptr;
+};
+
+const TgrAclrtFns& TgrGetAclrtFns()
+{
+    static const TgrAclrtFns fns = []() {
+        TgrAclrtFns resolved;
+        resolved.getDev = TgrResolveAclSymbol<TgrAclrtGetDeviceFn>("aclrtGetDevice");
+        resolved.mallocFn = TgrResolveAclSymbol<TgrAclrtMallocFn>("aclrtMalloc");
+        resolved.memsetFn = TgrResolveAclSymbol<TgrAclrtMemsetFn>("aclrtMemset");
+        return resolved;
+    }();
+    return fns;
+}
+
+bool TgrEnsureBarrierSlot(uint64_t& addrOut, uint32_t& slotOut)
+{
+    const TgrAclrtFns& fns = TgrGetAclrtFns();
+    if (fns.getDev == nullptr || fns.mallocFn == nullptr || fns.memsetFn == nullptr) {
+        OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                               "DAV_2002 persistent barrier: ACL runtime symbols unavailable.");
+        return false;
+    }
+    int32_t devId = -1;
+    if (fns.getDev(&devId) != 0 || devId < 0 || static_cast<uint32_t>(devId) >= TGR_BARRIER_MAX_DEVICES) {
+        OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                               "DAV_2002 persistent barrier: aclrtGetDevice failed (dev=%d).", devId);
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_tgrBarrierPoolMutex);
+    TgrBarrierPool& pool = g_tgrBarrierPools[devId];
+    if (pool.base == nullptr) {
+        const size_t totalBytes =
+            static_cast<size_t>(TGR_BARRIER_SLOTS) * static_cast<size_t>(TGR_BARRIER_SLOT_BYTES);
+        void* ptr = nullptr;
+        if (fns.mallocFn(&ptr, totalBytes, 0) != 0 || ptr == nullptr) {
+            OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 persistent barrier: aclrtMalloc failed.");
+            return false;
+        }
+        if (fns.memsetFn(ptr, totalBytes, 0, totalBytes) != 0) {
+            OP_LOGE_WITHOUT_REPORT("TextGatedResidual", "DAV_2002 persistent barrier: aclrtMemset failed.");
+            return false;
+        }
+        pool.base = ptr;
+    }
+    slotOut = pool.nextSlot;
+    pool.nextSlot = (pool.nextSlot + 1U) % TGR_BARRIER_SLOTS;
+    addrOut = reinterpret_cast<uint64_t>(pool.base) + static_cast<uint64_t>(slotOut) * TGR_BARRIER_SLOT_BYTES;
+    return true;
+}
+
+// Host metadata cache for the DAV_2002 tiling result. Tiling is a pure function of the op geometry,
+// attrs and AIC core count; caching it skips MatmulApiTiling construction/GetTiling and platform
+// queries on repeated launches. The barrier slot is refreshed on every call (never cached) so
+// distinct tiling instances keep landing on distinct persistent barrier slots.
+struct TgrArch20TilingKey {
+    int64_t B = 0;
+    int64_t S = 0;
+    uint32_t M = 0;
+    uint32_t D = 0;
+    uint32_t R = 0;
+    uint32_t H = 0;
+    uint32_t C = 0;
+    uint32_t useCombine = 0;
+    uint32_t hasGamma = 0;
+    uint32_t needBackward = 0;
+    uint32_t aicNum = 0;
+    uint32_t epsBits = 0;
+    int64_t weightLayout = 0;
+
+    bool operator==(const TgrArch20TilingKey& other) const
+    {
+        return B == other.B && S == other.S && M == other.M && D == other.D && R == other.R && H == other.H &&
+               C == other.C && useCombine == other.useCombine && hasGamma == other.hasGamma &&
+               needBackward == other.needBackward && aicNum == other.aicNum && epsBits == other.epsBits &&
+               weightLayout == other.weightLayout;
+    }
+};
+
+struct TgrArch20TilingCacheEntry {
+    TgrArch20TilingKey key{};
+    TextGatedResidualArch20TilingData tiling{};
+    uint32_t usedCoreNum = 0U;
+    uint64_t workspaceBytes = 0ULL;
+    bool valid = false;
+};
+
+constexpr uint32_t TGR_ARCH20_TILING_CACHE_CAP = 16U;
+thread_local TgrArch20TilingCacheEntry g_tgrArch20TilingCache[TGR_ARCH20_TILING_CACHE_CAP];
+thread_local uint32_t g_tgrArch20TilingCacheSize = 0U;
+thread_local uint32_t g_tgrArch20TilingCacheNext = 0U;
+
+TgrArch20TilingCacheEntry* TgrFindArch20TilingCache(const TgrArch20TilingKey& key)
+{
+    for (uint32_t i = 0; i < g_tgrArch20TilingCacheSize; ++i) {
+        TgrArch20TilingCacheEntry& entry = g_tgrArch20TilingCache[i];
+        if (entry.valid && entry.key == key) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+TgrArch20TilingCacheEntry* TgrStoreArch20TilingCache(const TgrArch20TilingKey& key)
+{
+    TgrArch20TilingCacheEntry* entry = nullptr;
+    if (g_tgrArch20TilingCacheSize < TGR_ARCH20_TILING_CACHE_CAP) {
+        entry = &g_tgrArch20TilingCache[g_tgrArch20TilingCacheSize++];
+    } else {
+        entry = &g_tgrArch20TilingCache[g_tgrArch20TilingCacheNext];
+        g_tgrArch20TilingCacheNext = (g_tgrArch20TilingCacheNext + 1U) % TGR_ARCH20_TILING_CACHE_CAP;
+    }
+    entry->key = key;
+    entry->valid = true;
+    return entry;
+}
 } // namespace
 
 namespace optiling {
@@ -51,6 +207,17 @@ constexpr uint32_t HC_PACKED_C = 4u;
 constexpr uint32_t HC_PACKED_H = 2048u;
 constexpr uint32_t HC_PACKED_D = 8192u;
 constexpr uint32_t HC_PACKED_R = 256u;
+// Shape specialization (P-ShapeSpec-01 / TILING_KEY):
+//   key 0 (default)  -> exact fp32 V2 path, used for decode, small/medium shapes and general geometries.
+//   key 1 (HalfV2)   -> half-precision Counter V2 chain + FMA-refined reciprocal + mixed vmla +
+//                       double-buffered xn16 prefetch, dispatched only for the Qwen4 Path B prefill
+//                       geometry with M >= 128 (T128/T256/T1024), where kernel-level msprof showed a
+//                       consistent 2.3-2.8% kernel/vec-time win over the exact fp32 path.
+constexpr uint32_t HC_HALF_V2_MIN_M = 128u;
+constexpr uint32_t HC_HALF_V2_C = 4u;
+constexpr uint32_t HC_HALF_V2_H = 2048u;
+constexpr uint32_t HC_HALF_V2_D = 8192u;
+constexpr uint32_t HC_HALF_V2_R = 256u;
 constexpr uint32_t M_TASK_LARGE = HC_MTASK_LARGE;
 constexpr uint32_t M_TASK_SMALL = HC_MTASK_SMALL;
 constexpr uint32_t L1_M_SMALL = HC_L1M_SMALL;
@@ -219,12 +386,51 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
 
     const bool usePathB = HcArch20Common::IsPathBEligible(usedCoreNum, C, H, R);
     const uint32_t pathMode = usePathB ? HcArch20Common::HC20_PATH_B_NSPLIT : HcArch20Common::HC20_PATH_A_MSPLIT;
+    const bool halfV2Shape =
+        (pathMode == HcArch20Common::HC20_PATH_B_NSPLIT) && (M >= HC_HALF_V2_MIN_M) && (C == HC_HALF_V2_C) &&
+        (H == HC_HALF_V2_H) && (D == HC_HALF_V2_D) && (R == HC_HALF_V2_R);
+    const uint64_t arch20TilingKey = halfV2Shape ? 1ULL : 0ULL;
     const uint32_t mTile = usePathB ? HcArch20Common::SelectPathBMTile(M) : HcArch20Common::HC20_M_TILE_PATH_A;
     OP_CHECK_IF(weightLayout == HC_WEIGHT_LAYOUT_PACKED_DOWN_UP &&
                     (pathMode != HcArch20Common::HC20_PATH_B_NSPLIT || hTile != 128u || kChunk != 1024u),
                 OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
                                        "weight_layout=1 requires Path B (hTile=128, kChunk=1024)."),
                 return ge::GRAPH_FAILED);
+
+    TgrArch20TilingKey cacheKey{};
+    cacheKey.B = B;
+    cacheKey.S = S;
+    cacheKey.M = M;
+    cacheKey.D = D;
+    cacheKey.R = R;
+    cacheKey.H = H;
+    cacheKey.C = C;
+    cacheKey.useCombine = useCombine;
+    cacheKey.hasGamma = hasGamma;
+    cacheKey.needBackward = needBackward;
+    cacheKey.aicNum = aicNum;
+    std::memcpy(&cacheKey.epsBits, &eps, sizeof(uint32_t));
+    cacheKey.weightLayout = weightLayout;
+    if (TgrArch20TilingCacheEntry* cached = TgrFindArch20TilingCache(cacheKey)) {
+        TextGatedResidualArch20TilingData arch20 = cached->tiling;
+        if (arch20.pathMode == HcArch20Common::HC20_PATH_B_NSPLIT) {
+            uint64_t barrierAddr = 0ULL;
+            uint32_t barrierSlot = 0U;
+            OP_CHECK_IF(!TgrEnsureBarrierSlot(barrierAddr, barrierSlot),
+                        OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                               "DAV_2002 persistent barrier allocation failed."),
+                        return ge::GRAPH_FAILED);
+            arch20.barrierBufAddr = barrierAddr;
+            arch20.barrierSlot = barrierSlot;
+        }
+        std::memcpy(rawTilingData->GetData(), &arch20, sizeof(arch20));
+        rawTilingData->SetDataSize(sizeof(arch20));
+        context->SetBlockDim(cached->usedCoreNum);
+        context->SetScheduleMode(1);
+        context->SetTilingKey(arch20TilingKey);
+        context->GetWorkspaceSizes(1)[0] = static_cast<size_t>(cached->workspaceBytes);
+        return ge::GRAPH_SUCCESS;
+    }
 
     matmul_tiling::MatmulApiTiling mm(ascendcPlatform);
     mm.SetAType(matmul_tiling::TPosition::TSCM, matmul_tiling::CubeFormat::NZ,
@@ -273,6 +479,16 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
                 return ge::GRAPH_FAILED);
 
     TextGatedResidualArch20TilingData arch20{};
+    if (pathMode == HcArch20Common::HC20_PATH_B_NSPLIT) {
+        uint64_t barrierAddr = 0ULL;
+        uint32_t barrierSlot = 0U;
+        OP_CHECK_IF(!TgrEnsureBarrierSlot(barrierAddr, barrierSlot),
+                    OP_LOGE_WITHOUT_REPORT("TextGatedResidual",
+                                           "DAV_2002 persistent barrier allocation failed."),
+                    return ge::GRAPH_FAILED);
+        arch20.barrierBufAddr = barrierAddr;
+        arch20.barrierSlot = barrierSlot;
+    }
     arch20.M = M;
     arch20.D = D;
     arch20.R = R;
@@ -308,8 +524,13 @@ ge::graphStatus Tiling4TextGatedResidualDav2002(gert::TilingContext* context,
 
     context->SetBlockDim(usedCoreNum);
     context->SetScheduleMode(1);
-    context->SetTilingKey(0);
+    context->SetTilingKey(arch20TilingKey);
     context->GetWorkspaceSizes(1)[0] = static_cast<size_t>(libWs + userWs);
+
+    TgrArch20TilingCacheEntry* cacheEntry = TgrStoreArch20TilingCache(cacheKey);
+    cacheEntry->tiling = arch20;
+    cacheEntry->usedCoreNum = usedCoreNum;
+    cacheEntry->workspaceBytes = libWs + userWs;
     return ge::GRAPH_SUCCESS;
 }
 
@@ -324,11 +545,9 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
 {
     if (context == nullptr || context->GetPlatformInfo() == nullptr)
         return ge::GRAPH_FAILED;
-    bool isDav2201 = false;
-    if (context != nullptr && context->GetPlatformInfo() != nullptr) {
-        auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-        isDav2201 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
-    }
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+    const NpuArch curArch = ascendcPlatform.GetCurNpuArch();
+    const bool isDav2201 = curArch == NpuArch::DAV_2201;
     const auto xShapePtr = context->GetInputShape(INPUT_X);
     const auto wDownShapePtr = context->GetInputShape(INPUT_W_DOWN);
     const auto wUpShapePtr = context->GetInputShape(INPUT_W_UP);
@@ -385,9 +604,8 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
     const uint32_t R = static_cast<uint32_t>(wDownShapePtr->GetStorageShape().GetDim(0));
     const uint32_t M = static_cast<uint32_t>(B * S);
     {
-        auto archPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-        if (archPlatform.GetCurNpuArch() == NpuArch::DAV_2002) {
-            return Tiling4TextGatedResidualDav2002(context, archPlatform, B, S, M, D, R, H, C,
+        if (curArch == NpuArch::DAV_2002) {
+            return Tiling4TextGatedResidualDav2002(context, ascendcPlatform, B, S, M, D, R, H, C,
                                                   hasWGate, needBackward, *epsPtr, weightLayout);
         }
         if (weightLayout != HC_WEIGHT_LAYOUT_STANDARD) {
@@ -469,8 +687,6 @@ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
     if (xDesc->GetDataType() == ge::DT_BF16) {
         dtypeId = HC_DTYPE_BF16;
     }
-    auto platformInfo = context->GetPlatformInfo();
-    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
     const bool a2FullBModel = isDav2201 && aicNum >= 16u && D == 10240u && R == 320u && C == 4u && H == 2560u;
     const bool a2TunedModel = a2FullBModel && dtypeId == HC_DTYPE_BF16 && hasWGate;

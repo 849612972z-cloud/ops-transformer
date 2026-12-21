@@ -35,6 +35,18 @@ static constexpr uint32_t HC20_PATH_B_L1_GATE_OFF = HC20_PATH_B_L1_B_ELEMS;  // 
 static constexpr uint32_t HC20_BSTAGE_HALF_ELEMS = 32U * 1024U;              // 64 KB UB staging buffer (2 x 32 KB ping-pong)
 static constexpr uint32_t HC20_BSTAGE_SLOT_ELEMS = 16U * 1024U;              // 32 KB per ping-pong slot
 
+// P66 (GM 512B-aligned bandwidth) + P34 (weight load reuse): the UB staging arena (68 KB) holds one 32 KB
+// source slot (bulk GM->UB load, up to rows*K = 16384 halfs) and one padded 34 KB NZ destination slot
+// (in-UB vector reorder output). MTE2 of the next tile and MTE3 of the previous tile overlap on separate
+// pipes around the (tiny) vector transpose.
+static constexpr uint32_t HC20_GM_ALIGN_BYTES = 512U;                         // P66 target GM alignment (bytes)
+static constexpr uint32_t HC20_NZ_STAGE_TILE_HALFS = 16384U;                  // 32 KB source tile (half elems)
+static constexpr uint32_t HC20_NZ_STAGE_DST_BASE = HC20_NZ_STAGE_TILE_HALFS;  // NZ dst slot follows the src slot
+// P66: NZ destination uses a padded odd block stride (rows + 1) to avoid UB bank-group conflicts,
+// so the dst slot holds up to tileElems (16384) + kSubK (<=1024) = 17408 halfs (34 KB).
+static constexpr uint32_t HC20_NZ_STAGE_DST_SLOT_HALFS = 17408U;
+static constexpr uint32_t HC20_NZ_MAX_TILES = 64U;                            // max tiles per streamed batch
+
 class HcCubeEngine {
 public:
     // Hard lifecycle rule on dav-m200: EXACTLY ONE REGIST_MATMUL_OBJ per core per launch,
@@ -308,6 +320,363 @@ public:
                 VecAddF32(upAccUb, upAccUb, cUb, elems);
             }
             AscendC::PipeBarrier<PIPE_ALL>();
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // P66 + P34 bulk weight staging (Path B, standard ND weight_layout=0):
+    //   1) large GM->UB block loads aligned on 512B row boundaries (one 2D block per row slice, or one contiguous
+    //      full-row block when kSubK == kFull, e.g. w_up rows [R] contiguous);
+    //   2) in-UB NZ reorder via full-width vector additions (8-block / 256B repeats, dstBlkStride = rows);
+    //   3) ONE contiguous (all rows) or large-block strided UB->L1 DataCopy per tile, replacing the per-row /
+    //      per-kFrac 32B-block DataCopy fragments of StageWeightSliceToB1AtStreamed.
+    // The 64 KB UB staging arena is split into 2 src slots + 2 dst slots (16 KB each) so MTE2, V(Gather) and
+    // MTE3 overlap across tiles (hardware event ping-pong, zero per-tile event allocation).
+    // ------------------------------------------------------------------------------------------------------------
+    struct HcStageTileDesc {
+        uint64_t gmOff;
+        uint32_t b1Off;
+        uint32_t kSubK;
+        uint32_t kFull;
+        uint32_t rcur;
+        uint32_t fcur;
+        uint32_t nPad;
+    };
+
+    // P66: pick a staging tile shape fitting one 32 KB slot (rows * fracs * 16 halfs <= 16384).
+    // Rows contiguous at full K (kLen == kFull, kStart == 0, e.g. w_up) split rows to keep GM loads contiguous;
+    // otherwise (w_down K-chunk slices out of D) split K into 512B-aligned row blocks (kSubK multiple of 256 halfs
+    // whenever the budget allows) with all rows of the NZ block staged together for a contiguous UB->L1 store.
+    __aicore__ inline void PlanNdStage(uint32_t nActual, uint32_t kLen, uint32_t kFull, uint32_t kStart,
+                                       uint32_t& rowTile, uint32_t& fracTile) const
+    {
+        const uint32_t kFracs = kLen / 16U;
+        const uint32_t slotHalves = HC20_NZ_STAGE_TILE_HALFS;
+        rowTile = nActual;
+        fracTile = kFracs;
+        if (static_cast<uint64_t>(nActual) * static_cast<uint64_t>(kLen) >
+            static_cast<uint64_t>(slotHalves)) {
+            const uint32_t rowSplit = (kLen == kFull && kStart == 0U)
+                ? ((slotHalves / kLen) / 16U) * 16U : 0U;
+            if (rowSplit >= 16U) {
+                rowTile = (rowSplit > nActual) ? nActual : rowSplit;
+                fracTile = kFracs;
+            } else {
+                rowTile = nActual;
+                fracTile = slotHalves / (nActual * 16U);
+                if (fracTile == 0U) {
+                    rowTile = 16U;
+                    fracTile = slotHalves / (16U * 16U);
+                }
+                if (fracTile == 0U) {
+                    fracTile = 1U;
+                }
+            }
+        }
+        if (fracTile > kFracs) {
+            fracTile = kFracs;
+        }
+        if (rowTile > nActual) {
+            rowTile = nActual;
+        }
+    }
+
+    // P66: in-UB ND->NZ block transpose executed on the vector unit at 8-block (256B) width.
+    // src layout: row-major [rcur rows][fcur * 16 halfs]; dst layout: NZ [fcur][rcur+1][16] (one padding
+    // block per kFrac keeps the dst block stride odd so the 8 blocks of a repeat never share a UB bank
+    // group -- otherwise the transpose serializes 8x).
+    // For each group of up to 8 kFracs (j0): one vadds with mask = jcur*16 halfs, repeat = rcur:
+    //   block(r, j0+b) -> block(j0+b, r) via srcBlkStride=1, srcRepStride=fcur, dstBlkStride=rcur+1,
+    //   dstRepStride=1. Only ceil(fcur/8) vector instructions per tile (e.g., 2 for 16 kFracs).
+    __aicore__ inline void EmitUbNzTranspose(const AscendC::LocalTensor<half>& dstSlot,
+                                             const AscendC::LocalTensor<half>& srcSlot,
+                                             uint32_t rcur, uint32_t fcur)
+    {
+        constexpr uint32_t BLKS_PER_REP = 8U;
+        const uint32_t dstRowStride = rcur + 1U;
+        for (uint32_t j0 = 0U; j0 < fcur; j0 += BLKS_PER_REP) {
+            const uint32_t jcur = (fcur - j0 < BLKS_PER_REP) ? (fcur - j0) : BLKS_PER_REP;
+            const AscendC::UnaryRepeatParams params(
+                static_cast<uint16_t>(dstRowStride), 1U, 1U, static_cast<uint8_t>(fcur));
+            AscendC::Adds(dstSlot[j0 * dstRowStride * 16U], srcSlot[j0 * 16U], static_cast<half>(0.0f),
+                          static_cast<uint64_t>(jcur * 16U), static_cast<uint8_t>(rcur), params);
+        }
+    }
+
+    __aicore__ inline void AppendNdSliceTiles(
+        HcStageTileDesc* tiles, uint32_t& numTiles, uint32_t maxTiles,
+        uint32_t n0, uint32_t nActual, uint32_t kFull, uint32_t kStart, uint32_t kLen,
+        uint32_t b1BlockOff) const
+    {
+        if (nActual == 0U || kLen == 0U) {
+            return;
+        }
+        const uint32_t nPad = HcArch20Common::AlignUpU32(nActual, 16U);
+        const uint32_t kFracs = kLen / 16U;
+        uint32_t rowTile = 0U;
+        uint32_t fracTile = 0U;
+        PlanNdStage(nActual, kLen, kFull, kStart, rowTile, fracTile);
+        for (uint32_t r0 = 0U; r0 < nActual; r0 += rowTile) {
+            const uint32_t rcur = (nActual - r0 < rowTile) ? (nActual - r0) : rowTile;
+            for (uint32_t kf0 = 0U; kf0 < kFracs; kf0 += fracTile) {
+                if (numTiles >= maxTiles) {
+                    return;
+                }
+                const uint32_t fcur = (kFracs - kf0 < fracTile) ? (kFracs - kf0) : fracTile;
+                HcStageTileDesc& t = tiles[numTiles++];
+                t.gmOff = static_cast<uint64_t>(n0 + r0) * static_cast<uint64_t>(kFull) +
+                          static_cast<uint64_t>(kStart + kf0 * 16U);
+                t.b1Off = b1BlockOff + kf0 * nPad * 16U + r0 * 16U;
+                t.kSubK = fcur * 16U;
+                t.kFull = kFull;
+                t.rcur = rcur;
+                t.fcur = fcur;
+                t.nPad = nPad;
+            }
+        }
+    }
+
+    __aicore__ inline void IssueNdTileLoad(const AscendC::GlobalTensor<half>& wGm,
+                                           const AscendC::LocalTensor<half>& srcSlot,
+                                           const HcStageTileDesc& t)
+    {
+        if (t.kSubK == t.kFull) {
+            // Full-row contiguous GM load (w_up: [rcur rows, R] contiguous, 512B-multiple row pitch).
+            AscendC::DataCopy(srcSlot, wGm[t.gmOff],
+                              t.rcur * t.kSubK);
+        } else {
+            // 512B-aligned strided row-block GM load (w_down: rows of kSubK halfs pitched by kFull).
+            const AscendC::DataCopyParams gm2ub{
+                static_cast<uint16_t>(t.rcur), static_cast<uint16_t>(t.kSubK / 16U),
+                static_cast<uint16_t>((t.kFull - t.kSubK) / 16U), 0U};
+            AscendC::DataCopy(srcSlot, wGm[t.gmOff], gm2ub);
+        }
+    }
+
+    __aicore__ inline void IssueNdTileStore(const AscendC::LocalTensor<half>& dstSlot,
+                                            const HcStageTileDesc& t)
+    {
+        // Padded source layout [fcur][rcur+1][16]: skip the 1 padding block per kFrac (srcStride=1).
+        // When all NZ rows are staged the L1 destination is contiguous (dstStride=0); row-split / w_gate
+        // tiles write only their valid rows with dstStride = nPad - rcur blocks.
+        const uint16_t dstStride = (t.rcur == t.nPad) ? 0U : static_cast<uint16_t>(t.nPad - t.rcur);
+        const AscendC::DataCopyParams nz2l1{
+            static_cast<uint16_t>(t.fcur), static_cast<uint16_t>(t.rcur), 1U, dstStride};
+        AscendC::DataCopy(b1Local_[t.b1Off], dstSlot, nz2l1);
+    }
+
+    // A3 (搬运与计算重叠): stateful ND-tile stream context so a caller can interleave weight staging with
+    // Cube compute. The src/dst UB slots are shared across steps; the V_MTE2 / MTE3_V tokens carry over
+    // from one step into the next (produced at the end of one step, consumed at the start of the next), so
+    // consecutive steps stay pipelined with no PIPE_ALL drain between them. The caller decouples each
+    // staged L1 B region from its Cube read with its own MTE3_MTE1 event.
+    struct HcNdStreamCtx {
+        AscendC::TEventID evM2V;
+        AscendC::TEventID evVM2;
+        AscendC::TEventID evVM3;
+        AscendC::TEventID evM3V;
+    };
+
+    __aicore__ inline void BeginNdStream(HcNdStreamCtx& ctx)
+    {
+        ctx.evM2V = pipe_->AllocEventID<AscendC::HardEvent::MTE2_V>();
+        ctx.evVM2 = pipe_->AllocEventID<AscendC::HardEvent::V_MTE2>();
+        ctx.evVM3 = pipe_->AllocEventID<AscendC::HardEvent::V_MTE3>();
+        ctx.evM3V = pipe_->AllocEventID<AscendC::HardEvent::MTE3_V>();
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ctx.evVM2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.evM3V);
+    }
+
+    __aicore__ inline void EndNdStream(HcNdStreamCtx& ctx)
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ctx.evVM2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.evM3V);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(ctx.evM2V);
+        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE2>(ctx.evVM2);
+        pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(ctx.evVM3);
+        pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(ctx.evM3V);
+    }
+
+    // Stream a tile list through a persistent context (no event alloc / no PIPE_ALL drain).
+    __aicore__ inline void StreamNdTilesStep(const AscendC::GlobalTensor<half>& wGm,
+                                             const AscendC::LocalTensor<half>& stageUb,
+                                             const HcStageTileDesc* tiles, uint32_t numTiles,
+                                             const HcNdStreamCtx& ctx)
+    {
+        if (numTiles == 0U) {
+            return;
+        }
+        const AscendC::LocalTensor<half> srcSlot = stageUb[0];
+        const AscendC::LocalTensor<half> dstSlot = stageUb[HC20_NZ_STAGE_DST_BASE];
+        // Consumes the V_MTE2 token carried from the previous step (or the initial token from BeginNdStream).
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ctx.evVM2);
+        // Prologue: prefetch tile 0 on MTE2 into the source slot.
+        IssueNdTileLoad(wGm, srcSlot, tiles[0]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.evM2V);
+
+        for (uint32_t i = 0U; i < numTiles; ++i) {
+            const HcStageTileDesc& t = tiles[i];
+            const uint32_t rcur = static_cast<uint32_t>(t.rcur);
+            const uint32_t fcur = static_cast<uint32_t>(t.fcur);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ctx.evM2V);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ctx.evM3V);
+            EmitUbNzTranspose(dstSlot, srcSlot, rcur, fcur);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ctx.evVM2);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ctx.evVM3);
+            if (i + 1U < numTiles) {
+                // Next tile's GM->UB load (MTE2) overlaps this tile's UB->L1 store (MTE3).
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ctx.evVM2);
+                IssueNdTileLoad(wGm, srcSlot, tiles[i + 1U]);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ctx.evM2V);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ctx.evVM3);
+            IssueNdTileStore(dstSlot, t);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ctx.evM3V);
+        }
+    }
+
+    __aicore__ inline void StreamNdTiles(const AscendC::GlobalTensor<half>& wGm,
+                                         const AscendC::LocalTensor<half>& stageUb,
+                                         const HcStageTileDesc* tiles, uint32_t numTiles)
+    {
+        if (numTiles == 0U) {
+            return;
+        }
+        HcNdStreamCtx ctx;
+        BeginNdStream(ctx);
+        StreamNdTilesStep(wGm, stageUb, tiles, numTiles, ctx);
+        EndNdStream(ctx);
+    }
+
+    // Stream one core's ENTIRE w_down slice [rStart..rStart+rCore, 0..D] (standard ND) into L1 b1 NZ once.
+    __aicore__ inline void StreamWeightDownNd(
+        const AscendC::GlobalTensor<half>& wDownGm, const AscendC::LocalTensor<half>& stageUb,
+        uint32_t rStart, uint32_t rCore, uint32_t D, uint32_t kChunk)
+    {
+        const uint32_t nPad = HcArch20Common::AlignUpU32(rCore, 16U);
+        HcStageTileDesc tiles[HC20_NZ_MAX_TILES];
+        uint32_t numTiles = 0U;
+        for (uint32_t k0 = 0U; k0 < D; k0 += kChunk) {
+            const uint32_t kActual = (D - k0 < kChunk) ? (D - k0) : kChunk;
+            uint32_t rowTile = 0U;
+            uint32_t fracTile = 0U;
+            PlanNdStage(rCore, kActual, D, k0, rowTile, fracTile);
+            const uint32_t kFracs = kActual / 16U;
+            const uint32_t need = ((rCore + rowTile - 1U) / rowTile) *
+                                  ((kFracs + fracTile - 1U) / fracTile);
+            if (numTiles + need > HC20_NZ_MAX_TILES) {
+                StreamNdTiles(wDownGm, stageUb, tiles, numTiles);
+                numTiles = 0U;
+            }
+            AppendNdSliceTiles(tiles, numTiles, HC20_NZ_MAX_TILES, rStart, rCore, D, k0, kActual, k0 * nPad);
+        }
+        StreamNdTiles(wDownGm, stageUb, tiles, numTiles);
+    }
+
+    // Stream one core's ENTIRE w_up slice [ch*H + hStart + h0 .., 0..R] (standard ND) into L1 b1 NZ once.
+    __aicore__ inline void StreamWeightUpNd(
+        const AscendC::GlobalTensor<half>& wUpGm, const AscendC::LocalTensor<half>& stageUb,
+        uint32_t hStart, uint32_t hCore, uint32_t hTile, uint32_t C, uint32_t H, uint32_t R)
+    {
+        HcStageTileDesc tiles[HC20_NZ_MAX_TILES];
+        uint32_t numTiles = 0U;
+        for (uint32_t h0Sub = 0U; h0Sub < hCore; h0Sub += hTile) {
+            const uint32_t hActual = (hCore - h0Sub < hTile) ? (hCore - h0Sub) : hTile;
+            uint32_t rowTile = 0U;
+            uint32_t fracTile = 0U;
+            PlanNdStage(hActual, R, R, 0U, rowTile, fracTile);
+            const uint32_t kFracs = R / 16U;
+            const uint32_t need = ((hActual + rowTile - 1U) / rowTile) *
+                                  ((kFracs + fracTile - 1U) / fracTile);
+            for (uint32_t ch = 0U; ch < C; ++ch) {
+                if (numTiles + need > HC20_NZ_MAX_TILES) {
+                    StreamNdTiles(wUpGm, stageUb, tiles, numTiles);
+                    numTiles = 0U;
+                }
+                const uint32_t d0 = ch * H + hStart + h0Sub;
+                const uint32_t b1Off = (ch * hCore + h0Sub) * R;
+                AppendNdSliceTiles(tiles, numTiles, HC20_NZ_MAX_TILES, d0, hActual, R, 0U, R, b1Off);
+            }
+        }
+        StreamNdTiles(wUpGm, stageUb, tiles, numTiles);
+    }
+
+    // A3: stage one K-chunk slice [k0, k0+kActual) of this core's w_down ND rows into L1 B NZ through the
+    // caller's persistent context (no PIPE_ALL; caller orders MTE3->MTE1 with its own event).
+    __aicore__ inline void StageWeightDownChunkNd(
+        const AscendC::GlobalTensor<half>& wGm, const AscendC::LocalTensor<half>& stageUb,
+        uint32_t rStart, uint32_t rCore, uint32_t D, uint32_t k0, uint32_t kActual,
+        const HcNdStreamCtx& ctx)
+    {
+        const uint32_t nPad = HcArch20Common::AlignUpU32(rCore, 16U);
+        HcStageTileDesc tiles[HC20_NZ_MAX_TILES];
+        uint32_t numTiles = 0U;
+        AppendNdSliceTiles(tiles, numTiles, HC20_NZ_MAX_TILES, rStart, rCore, D, k0, kActual, k0 * nPad);
+        StreamNdTilesStep(wGm, stageUb, tiles, numTiles, ctx);
+    }
+
+    // A3: stage one (h0Sub, ch) slice [hActual rows x R] of this core's w_up ND rows into L1 B NZ.
+    __aicore__ inline void StageWeightUpSliceNd(
+        const AscendC::GlobalTensor<half>& wGm, const AscendC::LocalTensor<half>& stageUb,
+        uint32_t hStart, uint32_t hCore, uint32_t hTile, uint32_t H, uint32_t R,
+        uint32_t h0Sub, uint32_t ch, const HcNdStreamCtx& ctx)
+    {
+        const uint32_t hActual = (hCore - h0Sub < hTile) ? (hCore - h0Sub) : hTile;
+        HcStageTileDesc tiles[HC20_NZ_MAX_TILES];
+        uint32_t numTiles = 0U;
+        const uint32_t d0 = ch * H + hStart + h0Sub;
+        const uint32_t b1Off = (ch * hCore + h0Sub) * R;
+        AppendNdSliceTiles(tiles, numTiles, HC20_NZ_MAX_TILES, d0, hActual, R, 0U, R, b1Off);
+        StreamNdTilesStep(wGm, stageUb, tiles, numTiles, ctx);
+    }
+
+    // P66 + P34 w_gate: 512B-aligned large GM->UB load of the [C, kActual] chunk, in-UB NZ reorder to
+    // [kFracs, C, 16], then ONE strided UB->L1 DMA writing only the valid rows (blockLen = C blocks,
+    // dstStride = 16 - C blocks) into the pre-zeroed 16-row padded gate L1 slot; padded rows stay zero.
+    // needZeroPadded=false is used when the dedicated L1 gate slot was already zeroed for this invocation.
+    __aicore__ inline void StreamGateChunkNd(
+        const AscendC::GlobalTensor<half>& wGateGm, const AscendC::LocalTensor<half>& stageUb,
+        uint32_t n0, uint32_t nActual, uint32_t k0, uint32_t kActual, uint32_t kFull,
+        uint32_t b1BaseOff, bool needZeroPadded)
+    {
+        if (nActual == 0U || kActual == 0U) {
+            return;
+        }
+        if (needZeroPadded) {
+            const uint32_t totalHalfs = kActual * 16U; // [kActual/16, 16 padded rows, 16]
+            const uint32_t zeroChunk = 8192U;          // 16 KB zero scratch (fits the dst slot)
+            const AscendC::LocalTensor<half> zeroUb = stageUb[HC20_NZ_STAGE_DST_BASE];
+            VecZeroHalf(zeroUb, zeroChunk);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            for (uint32_t off = 0U; off < totalHalfs; off += zeroChunk) {
+                const uint32_t cur = (totalHalfs - off < zeroChunk)
+                    ? (totalHalfs - off) : zeroChunk;
+                AscendC::DataCopy(b1Local_[b1BaseOff + off], zeroUb, cur);
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        uint32_t rowTile = 0U;
+        uint32_t fracTile = 0U;
+        PlanNdStage(nActual, kActual, kFull, k0, rowTile, fracTile);
+        const uint32_t kFracs = kActual / 16U;
+        const uint32_t need = ((nActual + rowTile - 1U) / rowTile) *
+                              ((kFracs + fracTile - 1U) / fracTile);
+        if (need <= HC20_NZ_MAX_TILES) {
+            HcStageTileDesc tiles[HC20_NZ_MAX_TILES];
+            uint32_t numTiles = 0U;
+            AppendNdSliceTiles(tiles, numTiles, HC20_NZ_MAX_TILES, n0, nActual, kFull, k0, kActual, b1BaseOff);
+            StreamNdTiles(wGateGm, stageUb, tiles, numTiles);
+        } else {
+            // Defensive chunked fallback (unreachable for validated C <= 10, kActual <= 1024).
+            for (uint32_t kk = 0U; kk < kActual; kk += 256U) {
+                const uint32_t cur = (kActual - kk < 256U) ? (kActual - kk) : 256U;
+                HcStageTileDesc tiles[HC20_NZ_MAX_TILES];
+                uint32_t numTiles = 0U;
+                AppendNdSliceTiles(tiles, numTiles, HC20_NZ_MAX_TILES, n0, nActual, kFull, k0 + kk, cur,
+                                   b1BaseOff + kk * 16U);
+                StreamNdTiles(wGateGm, stageUb, tiles, numTiles);
+            }
         }
     }
 
