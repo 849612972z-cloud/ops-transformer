@@ -89,9 +89,12 @@ public:
         }
 
         PrepareWeights(gPartialLse, firstPartial, splitCount, fdLseSubStride, rows);
+        // weightMat_ was written by the vector pipe; wait before scalar reads below.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
         AscendC::Duplicate(oAcc_, 0.0F, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t split = 0; split < splitCount; ++split) {
             const uint64_t partialOOffset = static_cast<uint64_t>(firstPartial + split) * groupSize * headDim;
             AscendC::DataCopy(oTmp_, gPartialO[partialOOffset], static_cast<int32_t>(rows * headDim));
@@ -100,13 +103,15 @@ public:
                 const float weight = weightMat_.GetValue(static_cast<int32_t>(row * LSE_ROW_PAD + split));
                 AscendC::Muls(oTmp_[row * headDim], oTmp_[row * headDim], weight, static_cast<int32_t>(headDim));
             }
-            GbsaArch20Sync::StageBarrier();
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Add(oAcc_, oAcc_, oTmp_, static_cast<int32_t>(rows * headDim));
-            GbsaArch20Sync::StageBarrier();
+            // Next split's MTE2 load overwrites oTmp_; order it after the vector Add read.
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         }
 
         AscendC::Cast(oOut_, oAcc_, AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        GbsaArch20Sync::VToMte3();
 
         const uint64_t baseOutputOffset =
             TensorOffsetTnd(qStorageToken, kvHead * groupSize, tilingData->numHeads, headDim);
@@ -129,10 +134,10 @@ private:
     __aicore__ inline void PrepareWeights(const AscendC::GlobalTensor<float>& gPartialLse, uint32_t firstPartial,
                                           uint32_t splitCount, uint32_t fdLseSubStride, uint32_t rows)
     {
-        for (uint32_t row = 0; row < Q_ROWS_PAD; ++row) {
-            AscendC::Duplicate(lseMat_[row * LSE_ROW_PAD], NEG_INF_VALUE, static_cast<int32_t>(LSE_ROW_PAD));
-        }
-        GbsaArch20Sync::StageBarrier();
+        AscendC::Duplicate(lseMat_, NEG_INF_VALUE,
+                           static_cast<int32_t>(Q_ROWS_PAD * LSE_ROW_PAD));
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         for (uint32_t split = 0; split < splitCount; ++split) {
             // One partial slot holds RoundUp(rows, 8) LSE floats (rows <= 16 on arch20).
             AscendC::DataCopy(lseTmp_, gPartialLse[static_cast<uint64_t>(firstPartial + split) * fdLseSubStride],
@@ -142,23 +147,27 @@ private:
                 lseMat_.SetValue(static_cast<int32_t>(row * LSE_ROW_PAD + split),
                                  lseTmp_.GetValue(static_cast<int32_t>(row)));
             }
-            GbsaArch20Sync::StageBarrier();
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
         }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         for (uint32_t row = 0; row < rows; ++row) {
             const int32_t base = static_cast<int32_t>(row * LSE_ROW_PAD);
-            AscendC::ReduceRepeat<AscendC::ReduceType::MAX>(scalar_, lseMat_[base], static_cast<int32_t>(splitCount),
+            AscendC::WholeReduceMax(scalar_, lseMat_[base], static_cast<int32_t>(splitCount),
                                                             1, 1, 1, 1);
-            GbsaArch20Sync::StageBarrier();
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             const float rowMax = scalar_.GetValue(0);
             AscendC::Adds(lseMat_[base], lseMat_[base], -rowMax, static_cast<int32_t>(splitCount));
             AscendC::Exp(lseMat_[base], lseMat_[base], static_cast<int32_t>(splitCount));
-            AscendC::ReduceRepeat<AscendC::ReduceType::SUM>(scalar_, lseMat_[base], static_cast<int32_t>(splitCount),
+            AscendC::WholeReduceSum(scalar_, lseMat_[base], static_cast<int32_t>(splitCount),
                                                             1, 1, 1, 1);
-            GbsaArch20Sync::StageBarrier();
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             const float rowSum = scalar_.GetValue(0);
             const float invSum = rowSum != 0.0F ? 1.0F / rowSum : 0.0F;
             AscendC::Muls(weightMat_[base], lseMat_[base], invSum, static_cast<int32_t>(splitCount));
-            GbsaArch20Sync::StageBarrier();
         }
     }
 

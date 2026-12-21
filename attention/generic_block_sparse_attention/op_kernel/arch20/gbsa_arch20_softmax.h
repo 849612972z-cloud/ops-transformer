@@ -64,9 +64,17 @@ public:
         pipe_->InitBuffer(unionWordBuf_, (EXACT_MASK_COLUMNS + 8U) * sizeof(int32_t));
         pipe_->InitBuffer(unionSlotBuf_, EXACT_MASK_COLUMNS * sizeof(float));
         pipe_->InitBuffer(unionNzBuf_, S_TILE_ELEMS * sizeof(float));
+        pipe_->InitBuffer(unionLowBuf_, EXACT_MASK_COLUMNS * sizeof(int16_t));
+        pipe_->InitBuffer(unionAndBuf_, EXACT_MASK_COLUMNS * sizeof(int16_t));
+        pipe_->InitBuffer(unionConstBuf_, EXACT_MASK_COLUMNS * sizeof(int16_t));
+        pipe_->InitBuffer(unionHalfBuf_, EXACT_MASK_COLUMNS * sizeof(half));
         unionWords_ = unionWordBuf_.Get<int32_t>();
         unionSlot_ = unionSlotBuf_.Get<float>();
         unionNz_ = unionNzBuf_.Get<float>();
+        unionLow_ = unionLowBuf_.Get<int16_t>();
+        unionAnd_ = unionAndBuf_.Get<int16_t>();
+        unionConst_ = unionConstBuf_.Get<int16_t>();
+        unionHalf_ = unionHalfBuf_.Get<half>();
     }
 
     __aicore__ inline void BeginTask()
@@ -82,10 +90,13 @@ public:
     __aicore__ inline void Process(const AscendC::LocalTensor<float>& sUb, const AscendC::LocalTensor<half>& pUb,
                                    uint32_t validCols, float scale)
     {
-        AscendC::Muls(sUb, sUb, scale, static_cast<int32_t>(S_TILE_ELEMS));
+        const uint32_t activeColumns = RoundUpU32(validCols, 16U);
+        const uint32_t activeFractals = activeColumns / 16U;
+        const uint32_t activeElems = activeColumns * Q_ROWS_PAD;
+        AscendC::Muls(sUb, sUb, scale, static_cast<int32_t>(activeElems));
         ApplyTailMask(sUb, validCols);
-        GbsaArch20Sync::StageBarrier();
-        OnlineUpdate(sUb, pUb, false);
+        AscendC::PipeBarrier<PIPE_V>();
+        OnlineUpdate(sUb, pUb, activeFractals, activeElems, false);
     }
 
     // Mode B (union): scale + exactMask (+ tail mask) + online softmax.
@@ -95,11 +106,14 @@ public:
                                         uint32_t validCols, float scale, const AscendC::GlobalTensor<int32_t>& maskGm,
                                         uint32_t rowBase, uint32_t groupSize)
     {
-        AscendC::Muls(sUb, sUb, scale, static_cast<int32_t>(S_TILE_ELEMS));
+        const uint32_t activeColumns = RoundUpU32(validCols, 16U);
+        const uint32_t activeFractals = activeColumns / 16U;
+        const uint32_t activeElems = activeColumns * Q_ROWS_PAD;
+        AscendC::Muls(sUb, sUb, scale, static_cast<int32_t>(activeElems));
         ApplyExactMask(sUb, validCols, maskGm, rowBase, groupSize);
         ApplyTailMask(sUb, validCols);
-        GbsaArch20Sync::StageBarrier();
-        OnlineUpdate(sUb, pUb, true);
+        AscendC::PipeBarrier<PIPE_V>();
+        OnlineUpdate(sUb, pUb, activeFractals, activeElems, true);
     }
 
     __aicore__ inline const AscendC::LocalTensor<float>& Alpha() const
@@ -121,6 +135,18 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         GbsaArch20Sync::StageBarrier();
         return finalRows_;
+    }
+
+    // Interleaved reciprocal of the running sum at the even lanes (value_r at 2r).
+    // Avoids the scalar compaction when the caller can read the even lanes directly.
+    __aicore__ inline const AscendC::LocalTensor<float>& InvSumInterleaved()
+    {
+        AscendC::Maxs(rowTmp2_, rowSumOld_, ROW_SCALE_EPS, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        AscendC::Duplicate(rowTmp_, 1.0F, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        AscendC::Div(rowTmp_, rowTmp_, rowTmp2_, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        AscendC::Muls(rowTmp2_, rowSumOld_, 1.0e30F, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        AscendC::Min(rowTmp_, rowTmp_, rowTmp2_, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        return rowTmp_;
     }
 
     // Contiguous (16-float) reciprocal of the running sum: invL[r] = 1/max(l[r], eps),
@@ -179,28 +205,24 @@ private:
         rowTmp2_ = vec_[224];
     }
 
-    // Columns [validCols, KV_TILE_TOKENS) are not visible. Full invalid fractals
-    // are overwritten with -inf; the partial fractal gets an additive 0/-inf
-    // pattern. L1 operands are zeroed once at kernel start, so the arithmetic is
-    // always finite + (-inf) = -inf.
+    // Only a partial 16-column fractal needs a tail mask: its columns [tail, 16)
+    // are invalid and must become -inf before exp. Complete invalid fractals
+    // beyond activeFractals are never touched by reductions/exp/cast; OnlineUpdate
+    // zeros P's invalid tail explicitly so PV still sees 512 zero-padded columns.
     __aicore__ inline void ApplyTailMask(const AscendC::LocalTensor<float>& sUb, uint32_t validCols)
     {
-        constexpr uint32_t totalFractals = S_TILE_ELEMS / NZ_FRACTAL_ELEMS; // 32
         const uint32_t fullFractals = validCols / 16U;
         const uint32_t tail = validCols % 16U;
-        const uint32_t firstInvalid = fullFractals + (tail != 0U ? 1U : 0U);
-        for (uint32_t f = firstInvalid; f < totalFractals; ++f) {
-            AscendC::Duplicate(sUb[f * NZ_FRACTAL_ELEMS], NEG_INF_VALUE, static_cast<int32_t>(NZ_FRACTAL_ELEMS));
-        }
         if (tail != 0U) {
             // A padded-NZ fractal is row-major: element index = m*16 + n. The visible
             // tail columns (n < tail) must be unmasked for EVERY row, so the 0 pattern
             // is written per row at m*16 (a single contiguous Duplicate only exempts
             // row 0 and masked all of rows 1..15, which fell back to uniform attention).
             AscendC::Duplicate(maskPat_, NEG_INF_VALUE, static_cast<int32_t>(NZ_FRACTAL_ELEMS));
-            for (uint32_t m = 0; m < Q_ROWS_PAD; ++m) {
-                AscendC::Duplicate(maskPat_[m * 16U], 0.0F, static_cast<int32_t>(tail));
-            }
+            // One repeated Duplicate writes the visible-tail zero prefix of every
+            // row (row stride 16 floats = 2 blocks), replacing 16 scalar-loop calls.
+            AscendC::Duplicate(maskPat_, 0.0F, static_cast<uint64_t>(tail), static_cast<uint8_t>(Q_ROWS_PAD),
+                               1U, 2U);
             AscendC::Add(sUb[fullFractals * NZ_FRACTAL_ELEMS], sUb[fullFractals * NZ_FRACTAL_ELEMS], maskPat_,
                          static_cast<int32_t>(NZ_FRACTAL_ELEMS));
         }
@@ -219,53 +241,90 @@ private:
         // dav-m200 has no usable int32 shift/And/Compare chain for this bitmap
         // (And is 16-bit-only, ShiftLeft/ShiftRight did not behave as bit shifts
         // in the Stage-2 probe, and scalar Ands is not implemented for int32).
-        // The per-slot predicate is therefore materialized with a bounded scalar
-        // sweep: columnNum words x at most 2 slots per 16-row chunk. Stage 5 can
-        // replace it once a vector bit-test path is proven on this target.
+        // Vector bit-test path: the mask word value is <= 0xFF, so casting the
+        // int32 words to int16 is exact; one 16-bit And keeps only bit `slot`,
+        // then int16 -> half -> float gives 0 or 2^slot, which scales exactly
+        // to 0 (visible) or EXACT_MASK_MIN_VALUE (masked).
         // MTE bursts must be a multiple of 32 B: copy AlignUp(columnNum, 8) INT32
         // words (8 words = 32 B) and consume only the first columnNum valid columns.
         // The exactMask row capacity is 4104*4 = 16416 words, every list length is a
         // multiple of 4 and each tile base is 512-word aligned, so the aligned copy
         // never leaves the row (unionWordBuf_ reserves +8 words for the tail).
         const uint32_t alignedColumns = RoundUpU32(columnNum, 8U);
+        // Only the column fractals that contain visible columns need exactMask
+        // work; ApplyTailMask overwrites the remaining fractals/columns with -inf.
+        const uint32_t activeColumns = RoundUpU32(columnNum, 16U);
+        const uint32_t activeFractals = activeColumns / 16U;
         AscendC::DataCopy(unionWords_, maskGm, static_cast<int32_t>(alignedColumns));
-        GbsaArch20Sync::Mte2ToS();
-        AscendC::Duplicate(unionNz_, 0.0F, static_cast<int32_t>(S_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        GbsaArch20Sync::Mte2ToV();
+        AscendC::Cast(unionLow_, unionWords_, AscendC::RoundMode::CAST_NONE, activeColumns);
+        AscendC::PipeBarrier<PIPE_V>();
         const uint32_t firstSlot = rowBase / groupSize;
         const uint32_t lastSlot = (rowBase + Q_ROWS_PAD - 1U) / groupSize;
-        for (uint32_t slot = firstSlot; slot <= lastSlot && slot < 32U; ++slot) {
-            for (uint32_t c = 0; c < columnNum; ++c) {
-                const int32_t word = unionWords_.GetValue(static_cast<int32_t>(c));
-                const bool masked = ((word >> slot) & 1) == 0;
-                unionSlot_.SetValue(static_cast<int32_t>(c), masked ? EXACT_MASK_MIN_VALUE : 0.0F);
+        // Every row of the 16-row chunk is overwritten by the slot data copies when
+        // all its slot indices are < 8; only chunks reaching beyond the 8-slot
+        // bitmap (groupSize=1 padded rows) need the full-image zero fill.
+        if (lastSlot >= 8U) {
+            AscendC::Duplicate(unionNz_, 0.0F, static_cast<int32_t>(S_TILE_ELEMS));
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        for (uint32_t slot = firstSlot; slot <= lastSlot && slot < 8U; ++slot) {
+            const int16_t bitValue = static_cast<int16_t>(1U << slot);
+            float invBitValue = 1.0F;
+            for (uint32_t s = 0U; s < slot; ++s) {
+                invBitValue *= 0.5F;
             }
-            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-            for (uint32_t row = 0; row < Q_ROWS_PAD; ++row) {
-                if (((rowBase + row) / groupSize) != slot) {
-                    continue;
-                }
-                // src contiguous 512-float slot vector -> dst NZ row (stride 256).
+            AscendC::Duplicate(unionConst_, bitValue, static_cast<int32_t>(activeColumns));
+            AscendC::And(unionAnd_, unionLow_, unionConst_, static_cast<int32_t>(activeColumns));
+            AscendC::Cast(unionHalf_, unionAnd_, AscendC::RoundMode::CAST_NONE, activeColumns);
+            AscendC::Cast(unionSlot_, unionHalf_, AscendC::RoundMode::CAST_NONE, activeColumns);
+            AscendC::Muls(unionSlot_, unionSlot_, (-EXACT_MASK_MIN_VALUE) * invBitValue,
+                          static_cast<int32_t>(activeColumns));
+            AscendC::Adds(unionSlot_, unionSlot_, EXACT_MASK_MIN_VALUE, static_cast<int32_t>(activeColumns));
+            AscendC::PipeBarrier<PIPE_V>();
+            const uint32_t slotRowStart = slot * groupSize;
+            const uint32_t slotRowEnd = slotRowStart + groupSize;
+            const uint32_t rowBegin = slotRowStart > rowBase ? (slotRowStart - rowBase) : 0U;
+            const uint32_t rowEnd =
+                slotRowEnd > rowBase ? MinU32(Q_ROWS_PAD, slotRowEnd - rowBase) : 0U;
+            for (uint32_t row = rowBegin; row < rowEnd; ++row) {
+                // src contiguous slot vector -> dst NZ row (stride 256).
                 AscendC::DataCopy(unionNz_[row * 16U], unionSlot_,
-                                  AscendC::DataCopyParams(static_cast<uint16_t>(KV_TILE_TOKENS / 16U), 2U, 0U, 30U));
+                                  AscendC::DataCopyParams(static_cast<uint16_t>(activeFractals), 2U, 0U, 30U));
             }
             AscendC::PipeBarrier<PIPE_V>();
         }
-        AscendC::Add(sUb, sUb, unionNz_, static_cast<int32_t>(S_TILE_ELEMS));
+        AscendC::Add(sUb, sUb, unionNz_, static_cast<int32_t>(activeColumns * Q_ROWS_PAD));
     }
 
     __aicore__ inline void OnlineUpdate(const AscendC::LocalTensor<float>& sUb, const AscendC::LocalTensor<half>& pUb,
-                                        bool clampMax)
+                                        uint32_t activeFractals, uint32_t activeElems, bool clampMax)
     {
-        constexpr uint32_t totalFractals = S_TILE_ELEMS / NZ_FRACTAL_ELEMS;
+        constexpr uint32_t groupFractals = 8U;
         constexpr int32_t rowElems = static_cast<int32_t>(Q_ROWS_PAD);
-        // Tile row max: value_r at index 2r (vcmax pair layout).
-        AscendC::Duplicate(rowMaxTile_, NEG_INF_VALUE, static_cast<int32_t>(2U * Q_ROWS_PAD));
-        for (uint32_t f = 0; f < totalFractals; ++f) {
-            AscendC::ReduceRepeat<AscendC::ReduceType::MAX>(rowTmp_, sUb[f * NZ_FRACTAL_ELEMS], rowElems,
-                                                            static_cast<int32_t>(Q_ROWS_PAD), 1, 1, 2);
-            AscendC::Max(rowMaxTile_, rowMaxTile_, rowTmp_, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        constexpr int32_t rowPairs = static_cast<int32_t>(2U * Q_ROWS_PAD);
+        constexpr int32_t groupChunks = static_cast<int32_t>(groupFractals * Q_ROWS_PAD);
+        const uint32_t fullGroups = activeFractals / groupFractals;
+        // Tile row max: value_r at index 2r (vcmax pair layout). Batch eight
+        // column fractals (128 row chunks) per vcmax call; rowBcast_ is free
+        // scratch here and gets overwritten by BroadcastRows below.
+        AscendC::Duplicate(rowMaxTile_, NEG_INF_VALUE, rowPairs);
+        for (uint32_t g = 0U; g < fullGroups; ++g) {
+            const uint32_t baseF = g * groupFractals;
+            AscendC::WholeReduceMax(rowBcast_, sUb[baseF * NZ_FRACTAL_ELEMS], rowElems, groupChunks, 1, 1, 2);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[0], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[32], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[64], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[96], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[128], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[160], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[192], rowPairs);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowBcast_[224], rowPairs);
+        }
+        for (uint32_t f = fullGroups * groupFractals; f < activeFractals; ++f) {
+            AscendC::WholeReduceMax(rowTmp_, sUb[f * NZ_FRACTAL_ELEMS], rowElems,
+                                    static_cast<int32_t>(Q_ROWS_PAD), 1, 1, 2);
+            AscendC::Max(rowMaxTile_, rowMaxTile_, rowTmp_, rowPairs);
         }
         // m_new = max(m_old, tile_max); union clamps the max so that fully masked
         // rows produce exp(S - m) = 0 instead of exp(0) = 1.
@@ -275,37 +334,51 @@ private:
         }
         AscendC::Sub(rowAlpha_, rowMaxOld_, rowMaxNew_, static_cast<int32_t>(2U * Q_ROWS_PAD));
         AscendC::Exp(rowAlpha_, rowAlpha_, static_cast<int32_t>(2U * Q_ROWS_PAD));
-        GbsaArch20Sync::StageBarrier();
-
-        BroadcastRows(rowMaxNew_);
-        AscendC::Sub(sUb, sUb, rowBcast_, static_cast<int32_t>(S_TILE_ELEMS));
-        AscendC::Exp(sUb, sUb, static_cast<int32_t>(S_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        // BroadcastRows starts with a V->S event, which orders the scalar reads of
+        // rowMaxNew_ after the vector Max/Exp above; no full stage barrier needed.
+        BroadcastRows(rowMaxNew_, activeFractals);
+        AscendC::Sub(sUb, sUb, rowBcast_, static_cast<int32_t>(activeElems));
+        AscendC::Exp(sUb, sUb, static_cast<int32_t>(activeElems));
+        AscendC::PipeBarrier<PIPE_V>();
 
         // Tile row sum at the same even lanes (vcadd one result per repeat).
-        AscendC::Duplicate(rowSumTile_, 0.0F, static_cast<int32_t>(2U * Q_ROWS_PAD));
-        for (uint32_t f = 0; f < totalFractals; ++f) {
-            AscendC::ReduceRepeat<AscendC::ReduceType::SUM>(rowTmp2_, sUb[f * NZ_FRACTAL_ELEMS], rowElems,
-                                                            static_cast<int32_t>(Q_ROWS_PAD), 2, 1, 2);
-            AscendC::Add(rowSumTile_, rowSumTile_, rowTmp2_, static_cast<int32_t>(2U * Q_ROWS_PAD));
+        // Batch eight column fractals per vcadd call, matching the max path.
+        AscendC::Duplicate(rowSumTile_, 0.0F, rowPairs);
+        for (uint32_t g = 0U; g < fullGroups; ++g) {
+            const uint32_t baseF = g * groupFractals;
+            AscendC::WholeReduceSum(rowBcast_, sUb[baseF * NZ_FRACTAL_ELEMS], rowElems, groupChunks, 2, 1, 2);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[0], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[32], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[64], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[96], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[128], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[160], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[192], rowPairs);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowBcast_[224], rowPairs);
+        }
+        for (uint32_t f = fullGroups * groupFractals; f < activeFractals; ++f) {
+            AscendC::WholeReduceSum(rowTmp2_, sUb[f * NZ_FRACTAL_ELEMS], rowElems,
+                                    static_cast<int32_t>(Q_ROWS_PAD), 2, 1, 2);
+            AscendC::Add(rowSumTile_, rowSumTile_, rowTmp2_, rowPairs);
         }
         AscendC::Mul(rowSumOld_, rowSumOld_, rowAlpha_, static_cast<int32_t>(2U * Q_ROWS_PAD));
         AscendC::Add(rowSumOld_, rowSumOld_, rowSumTile_, static_cast<int32_t>(2U * Q_ROWS_PAD));
         AscendC::Muls(rowMaxOld_, rowMaxNew_, 1.0F, static_cast<int32_t>(2U * Q_ROWS_PAD));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::Cast(pUb, sUb, AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(S_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::Cast(pUb, sUb, AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(activeElems));
+        // P's invalid tail is not relayed; LoadPFromGm keeps P L1's tail zero.
+        // Callers immediately issue VToMte3() before reading pUb_ via MTE3.
     }
 
     // Broadcast 16 row scalars (even lanes of the interleaved vector) into the
-    // padded NZ image: 32 column fractals of 512 fp32.
-    __aicore__ inline void BroadcastRows(const AscendC::LocalTensor<float>& rowVec)
+    // active column fractals of the padded NZ image.
+    __aicore__ inline void BroadcastRows(const AscendC::LocalTensor<float>& rowVec, uint32_t activeFractals)
     {
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         constexpr uint64_t maskCount = static_cast<uint64_t>(Q_ROWS_PAD);
-        constexpr uint8_t repeats = static_cast<uint8_t>(S_TILE_ELEMS / NZ_FRACTAL_ELEMS); // 32
+        const uint8_t repeats = static_cast<uint8_t>(activeFractals);
         for (uint32_t r = 0; r < Q_ROWS_PAD; ++r) {
             const float value = rowVec.GetValue(static_cast<int32_t>(2U * r));
             AscendC::Duplicate(rowBcast_[r * 16U], value, maskCount, repeats, 1U, 32U);
@@ -320,6 +393,10 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> unionWordBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> unionSlotBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> unionNzBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> unionLowBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> unionAndBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> unionConstBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> unionHalfBuf_;
     AscendC::LocalTensor<float> vec_;
     AscendC::LocalTensor<float> maskPat_;
     AscendC::LocalTensor<float> rowBcast_;
@@ -327,6 +404,10 @@ private:
     AscendC::LocalTensor<int32_t> unionWords_;
     AscendC::LocalTensor<float> unionSlot_;
     AscendC::LocalTensor<float> unionNz_;
+    AscendC::LocalTensor<int16_t> unionLow_;
+    AscendC::LocalTensor<int16_t> unionAnd_;
+    AscendC::LocalTensor<int16_t> unionConst_;
+    AscendC::LocalTensor<half> unionHalf_;
     AscendC::LocalTensor<float> rowMaxOld_;
     AscendC::LocalTensor<float> rowMaxTile_;
     AscendC::LocalTensor<float> rowMaxNew_;

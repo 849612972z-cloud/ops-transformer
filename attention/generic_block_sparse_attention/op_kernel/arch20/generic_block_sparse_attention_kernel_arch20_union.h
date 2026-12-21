@@ -78,14 +78,38 @@ public:
             trap();
         }
         const uint32_t totalTaskNum = static_cast<uint32_t>(meta->saTotalTaskNum);
-        if (coreIdx < totalTaskNum) {
+        // A task can hold up to ceil(8 * groupSize / 16) independent 16-row chunks
+        // (4 for groupSize=8). When there are fewer tasks than cores, distribute
+        // the chunks themselves so a single small union group still uses multiple
+        // cores (e.g. U8 uses 4 cores instead of only core 0).
+        const bool chunkParallel = totalTaskNum > 0U && totalTaskNum < coreNum;
+        uint32_t totalChunkNum = totalTaskNum;
+        if (chunkParallel) {
+            totalChunkNum = 0U;
+            for (uint32_t taskIdx = 0U; taskIdx < totalTaskNum; ++taskIdx) {
+                totalChunkNum += CountUnionTaskChunks(taskIdx);
+            }
+        }
+        const bool hasWork = chunkParallel ? (coreIdx < totalChunkNum) : (coreIdx < totalTaskNum);
+        if (hasWork) {
             cube_.ZeroL1(zeroUbF_, zeroScratchGm_, zeroUb_);
             softmax_.InitUnionBuffers(&pipe_);
-        }
-
-        // Union has no FD: plain round-robin task split across the fuse cores.
-        for (uint32_t taskIdx = coreIdx; taskIdx < totalTaskNum; taskIdx += coreNum) {
-            RunUnionTask(taskIdx);
+            if (chunkParallel) {
+                uint32_t globalChunk = 0U;
+                for (uint32_t taskIdx = 0U; taskIdx < totalTaskNum; ++taskIdx) {
+                    const uint32_t chunkCount = CountUnionTaskChunks(taskIdx);
+                    for (uint32_t chunk = 0U; chunk < chunkCount; ++chunk, ++globalChunk) {
+                        if ((globalChunk % coreNum) == coreIdx) {
+                            RunUnionTask(taskIdx, chunk, false);
+                        }
+                    }
+                }
+            } else {
+                // Union has no FD: plain round-robin task split across the fuse cores.
+                for (uint32_t taskIdx = coreIdx; taskIdx < totalTaskNum; taskIdx += coreNum) {
+                    RunUnionTask(taskIdx, 0U, true);
+                }
+            }
         }
 
         cube_.Finish();
@@ -130,9 +154,11 @@ private:
         gO_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(params.o), tiling_.totalQTokens * tiling_.numHeads *
                                                                          tiling_.embeddingSize);
         __gm__ uint8_t* user = AscendC::GetUserWorkspace(params.workSpace);
-        gP_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(user + tiling_.mm1OutSize));
-        zeroScratchGm_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(user + tiling_.arch20ZeroScratchOffset),
-                                       ZERO_SCRATCH_BYTES / sizeof(half));
+        gP_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(user));
+        zeroScratchGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ half*>(user + tiling_.arch20ZeroScratchOffset +
+                                           static_cast<uint64_t>(AscendC::GetBlockIdx()) * ZERO_SCRATCH_BYTES),
+            ZERO_SCRATCH_BYTES / sizeof(half));
     }
 
     __aicore__ inline void InitBuffers()
@@ -150,7 +176,93 @@ private:
         rescale_.Init(&pipe_);
     }
 
-    __aicore__ inline void RunUnionTask(uint32_t taskIdx)
+    struct UnionTaskDesc {
+        uint32_t qUnit = 0U;
+        uint32_t kvHeadIdx = 0U;
+        uint32_t batchIdx = 0U;
+        uint32_t unitInBatch = 0U;
+        uint32_t qTokenInBatch = 0U;
+        uint32_t rowsInUnit = 0U;
+        uint32_t taskRows = 0U;
+        uint32_t qStorageLen = 0U;
+        uint32_t kvSeqlen = 0U;
+        uint32_t qSeqlen = 0U;
+        uint64_t qStorageToken = 0U;
+        uint64_t gmOffsetQ = 0U;
+        uint64_t tokenStride = 0U;
+    };
+
+    __aicore__ inline void DecodeUnionTask(uint32_t taskIdx, UnionTaskDesc& desc)
+    {
+        const uint32_t groupSize = tiling_.groupSize;
+        const uint32_t embed = tiling_.embeddingSize;
+        const uint32_t qHeads = tiling_.numHeads;
+        const uint32_t kvHeads = tiling_.kvHeads;
+        desc = {};
+        desc.qUnit = taskIdx / kvHeads;
+        desc.kvHeadIdx = taskIdx % kvHeads;
+        const uint32_t qHeadStart = desc.kvHeadIdx * groupSize;
+        uint32_t accum = 0U;
+        desc.unitInBatch = desc.qUnit;
+        for (uint32_t b = 0U; b < tiling_.batch; ++b) {
+            const uint32_t storageLen = static_cast<uint32_t>(gCuSeqLengths_.GetValue(static_cast<int64_t>(b + 1U)) -
+                                                              gCuSeqLengths_.GetValue(static_cast<int64_t>(b)));
+            const uint32_t batchLen =
+                hasSequsedQ_ ? static_cast<uint32_t>(gSequsedQ_.GetValue(static_cast<int64_t>(b))) : storageLen;
+            const uint32_t unitLen = CeilDivU32(batchLen, UNION_SIZE);
+            if (desc.qUnit < accum + unitLen) {
+                desc.batchIdx = b;
+                desc.unitInBatch = desc.qUnit - accum;
+                break;
+            }
+            accum += unitLen;
+        }
+        desc.qStorageLen =
+            static_cast<uint32_t>(gCuSeqLengths_.GetValue(static_cast<int64_t>(desc.batchIdx + 1U)) -
+                                  gCuSeqLengths_.GetValue(static_cast<int64_t>(desc.batchIdx)));
+        desc.kvSeqlen = static_cast<uint32_t>(gSequsedKv_.GetValue(static_cast<int64_t>(desc.batchIdx)));
+        desc.qSeqlen = hasSequsedQ_ ? static_cast<uint32_t>(gSequsedQ_.GetValue(static_cast<int64_t>(desc.batchIdx))) :
+                                      desc.qStorageLen;
+        desc.qTokenInBatch = desc.unitInBatch * UNION_SIZE;
+        desc.rowsInUnit =
+            MinU32(UNION_SIZE, desc.qSeqlen > desc.qTokenInBatch ? desc.qSeqlen - desc.qTokenInBatch : 0U);
+        desc.taskRows = desc.rowsInUnit * groupSize;
+        desc.qStorageToken =
+            static_cast<uint64_t>(gCuSeqLengths_.GetValue(static_cast<int64_t>(desc.batchIdx))) + desc.qTokenInBatch;
+        desc.gmOffsetQ = TensorOffsetTnd(desc.qStorageToken, qHeadStart, qHeads, embed);
+        desc.tokenStride = static_cast<uint64_t>(qHeads) * embed;
+    }
+
+    // Number of independent 16-row chunks in this task. Empty tasks return 1 so
+    // one core owns their whole zero-fill store.
+    __aicore__ inline uint32_t CountUnionTaskChunks(uint32_t taskIdx)
+    {
+        const uint32_t blockY = tiling_.blockShapeY;
+        UnionTaskDesc desc;
+        DecodeUnionTask(taskIdx, desc);
+        if (desc.qSeqlen == 0U || desc.kvSeqlen == 0U || desc.rowsInUnit == 0U) {
+            return 1U;
+        }
+        const int64_t sparseIdxBase =
+            static_cast<int64_t>(desc.kvHeadIdx) * tiling_.qBlockNum * tiling_.topK +
+            static_cast<int64_t>(desc.qUnit) * tiling_.topK;
+        const int64_t countOffset = static_cast<int64_t>(desc.kvHeadIdx) * tiling_.qBlockNum + desc.qUnit;
+        uint32_t explicitBlockCount = static_cast<uint32_t>(gSparseBlockCount_.GetValue(countOffset));
+        explicitBlockCount = MinU32(explicitBlockCount, tiling_.topK);
+        if (explicitBlockCount == 0U) {
+            return 1U;
+        }
+        auto gTaskSparseBlockIdx = gSparseBlockIdx_[sparseIdxBase];
+        uint32_t validKvTokens = 0U;
+        GbsaSparseGeometry::CalcSparseKvSize(gTaskSparseBlockIdx, explicitBlockCount, blockY, desc.kvSeqlen,
+                                             validKvTokens);
+        if (CeilDivU32(validKvTokens, KV_TILE_TOKENS) == 0U) {
+            return 1U;
+        }
+        return CeilDivU32(desc.taskRows, Q_ROWS_PAD);
+    }
+
+    __aicore__ inline void RunUnionTask(uint32_t taskIdx, uint32_t chunkFilter, bool allChunks)
     {
         const uint32_t groupSize = tiling_.groupSize;
         const uint32_t embed = tiling_.embeddingSize;
@@ -158,40 +270,18 @@ private:
         const uint32_t kvHeads = tiling_.kvHeads;
         const uint32_t blockY = tiling_.blockShapeY;
 
-        // Task = union group x KV head; groups are counted across the batch.
-        const uint32_t qUnit = taskIdx / kvHeads;
-        const uint32_t kvHeadIdx = taskIdx % kvHeads;
-        const uint32_t qHeadStart = kvHeadIdx * groupSize;
-        uint32_t batchIdx = 0U;
-        uint32_t unitInBatch = qUnit;
-        uint32_t accum = 0U;
-        for (uint32_t b = 0U; b < tiling_.batch; ++b) {
-            const uint32_t storageLen = static_cast<uint32_t>(gCuSeqLengths_.GetValue(static_cast<int64_t>(b + 1U)) -
-                                                              gCuSeqLengths_.GetValue(static_cast<int64_t>(b)));
-            const uint32_t batchLen =
-                hasSequsedQ_ ? static_cast<uint32_t>(gSequsedQ_.GetValue(static_cast<int64_t>(b))) : storageLen;
-            const uint32_t unitLen = CeilDivU32(batchLen, UNION_SIZE);
-            if (qUnit < accum + unitLen) {
-                batchIdx = b;
-                unitInBatch = qUnit - accum;
-                break;
-            }
-            accum += unitLen;
-        }
-        const uint32_t qStorageLen =
-            static_cast<uint32_t>(gCuSeqLengths_.GetValue(static_cast<int64_t>(batchIdx + 1U)) -
-                                  gCuSeqLengths_.GetValue(static_cast<int64_t>(batchIdx)));
-        const uint32_t kvSeqlen = static_cast<uint32_t>(gSequsedKv_.GetValue(static_cast<int64_t>(batchIdx)));
-        const uint32_t qSeqlen =
-            hasSequsedQ_ ? static_cast<uint32_t>(gSequsedQ_.GetValue(static_cast<int64_t>(batchIdx))) : qStorageLen;
-        const uint32_t qTokenInBatch = unitInBatch * UNION_SIZE;
-        const uint32_t rowsInUnit = MinU32(UNION_SIZE, qSeqlen > qTokenInBatch ? qSeqlen - qTokenInBatch : 0U);
-        const uint32_t taskRows = rowsInUnit * groupSize;
-        const uint64_t qStorageToken =
-            static_cast<uint64_t>(gCuSeqLengths_.GetValue(static_cast<int64_t>(batchIdx))) + qTokenInBatch;
-        const uint64_t gmOffsetQ = TensorOffsetTnd(qStorageToken, qHeadStart, qHeads, embed);
+        UnionTaskDesc desc;
+        DecodeUnionTask(taskIdx, desc);
+        const uint32_t qUnit = desc.qUnit;
+        const uint32_t kvHeadIdx = desc.kvHeadIdx;
+        const uint32_t batchIdx = desc.batchIdx;
+        const uint32_t rowsInUnit = desc.rowsInUnit;
+        const uint32_t taskRows = desc.taskRows;
+        const uint32_t kvSeqlen = desc.kvSeqlen;
+        const uint32_t qSeqlen = desc.qSeqlen;
+        const uint64_t gmOffsetQ = desc.gmOffsetQ;
         const uint64_t gmOffsetO = gmOffsetQ;
-        const uint64_t tokenStride = static_cast<uint64_t>(qHeads) * embed;
+        const uint64_t tokenStride = desc.tokenStride;
 
         if (qSeqlen == 0U || kvSeqlen == 0U || rowsInUnit == 0U) {
             const uint32_t rows = taskRows > 0U ? taskRows : groupSize;
@@ -237,8 +327,36 @@ private:
         const uint64_t maskBase =
             (static_cast<uint64_t>(kvHeadIdx) * tiling_.qBlockNum + qUnit) * maskGroupStride;
 
+        // K/V GM rows are [token][kvHead][D]; shift by the kv head's column
+        // offset before the per-head L1 zN gather.
+        AscendC::GlobalTensor<half> gKHead;
+        gKHead.SetGlobalBuffer(kPtr_ + static_cast<uint64_t>(kvHeadIdx) * embed,
+                               static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
+                                                     tiling_.embeddingSize));
+        AscendC::GlobalTensor<half> gVHead;
+        gVHead.SetGlobalBuffer(vPtr_ + static_cast<uint64_t>(kvHeadIdx) * embed,
+                               static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
+                                                     tiling_.embeddingSize));
+        // Every chunk of this union group reuses the same sparse KV tile list. For
+        // single-tile tasks (the common union case) kL1/vL1 stay valid across all
+        // chunks, so gather once per task instead of once per 16-row chunk.
+        const bool kvPreloaded = (kvSLoopNum == 1U);
+        if (kvPreloaded) {
+            const uint32_t tileTokens = MinU32(KV_TILE_TOKENS, validKvTokens);
+            const uint32_t blocks = CeilDivU32(tileTokens, blockY);
+            cube_.EnsureKL1Initialized(tileTokens, zeroScratchGm_);
+            cube_.GatherK(gKHead, gBatchBlockTable, gTaskSparseBlockIdx, 0U, blocks, 0U, blockY, strideKVRow,
+                          kPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
+            cube_.CommitKL1Coverage(tileTokens);
+            cube_.EnsureVL1Initialized(tileTokens, zeroScratchGm_);
+            cube_.GatherV(gVHead, gBatchBlockTable, gTaskSparseBlockIdx, 0U, blocks, 0U, blockY, strideKVRow,
+                          vPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
+        }
+
         const uint32_t chunkCount = CeilDivU32(taskRows, Q_ROWS_PAD);
-        for (uint32_t chunk = 0U; chunk < chunkCount; ++chunk) {
+        const uint32_t chunkBegin = allChunks ? 0U : chunkFilter;
+        const uint32_t chunkEnd = allChunks ? chunkCount : MinU32(chunkFilter + 1U, chunkCount);
+        for (uint32_t chunk = chunkBegin; chunk < chunkEnd; ++chunk) {
             const uint32_t rowBase = chunk * Q_ROWS_PAD;
             const uint32_t rowsThis = MinU32(Q_ROWS_PAD, taskRows - rowBase);
             cube_.LoadUnionQ(gQ_, gmOffsetQ + static_cast<uint64_t>(rowBase / groupSize) * tokenStride, rowsThis,
@@ -251,36 +369,38 @@ private:
                 const uint32_t firstSlot = tileStart / blockY;
                 const uint32_t blocks = CeilDivU32(tileTokens, blockY);
 
-                // K/V GM rows are [token][kvHead][D]; shift by the kv head's column
-                // offset before the per-head L1 zN gather.
-                AscendC::GlobalTensor<half> gKHead;
-                gKHead.SetGlobalBuffer(kPtr_ + static_cast<uint64_t>(kvHeadIdx) * embed,
-                                       static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
-                                                             tiling_.embeddingSize));
-                AscendC::GlobalTensor<half> gVHead;
-                gVHead.SetGlobalBuffer(vPtr_ + static_cast<uint64_t>(kvHeadIdx) * embed,
-                                       static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
-                                                             tiling_.embeddingSize));
-                cube_.GatherK(gKHead, gBatchBlockTable, gTaskSparseBlockIdx, firstSlot, blocks, 0U, blockY, strideKVRow,
-                              kPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
-                cube_.GatherV(gVHead, gBatchBlockTable, gTaskSparseBlockIdx, firstSlot, blocks, 0U, blockY, strideKVRow,
-                              vPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U, 0U);
+                if (!(kvPreloaded && tile == 0U)) {
+                    cube_.EnsureKL1Initialized(tileTokens, zeroScratchGm_);
+                    cube_.GatherK(gKHead, gBatchBlockTable, gTaskSparseBlockIdx, firstSlot, blocks, 0U, blockY,
+                                  strideKVRow, kPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U,
+                                  0U);
+                    cube_.CommitKL1Coverage(tileTokens);
+                    cube_.EnsureVL1Initialized(tileTokens, zeroScratchGm_);
+                    cube_.GatherV(gVHead, gBatchBlockTable, gTaskSparseBlockIdx, firstSlot, blocks, 0U, blockY,
+                                  strideKVRow, vPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, 0U,
+                                  0U);
+                }
 
-                cube_.QkRounds(sUb_);
+                cube_.QkRounds(sUb_, tileTokens);
                 const uint64_t maskOffset = maskBase + static_cast<uint64_t>(tile) * KV_TILE_TOKENS;
                 softmax_.ProcessUnion(sUb_, pUb_, tileTokens, tiling_.scaleValue, gExactMask_[maskOffset], rowBase,
                                       groupSize);
 
+                const uint32_t activeElems = RoundUpU32(tileTokens, 16U) * Q_ROWS_PAD;
                 GbsaArch20Sync::VToMte3();
-                AscendC::DataCopy(gP_[pRelayOffset], pUb_, static_cast<int32_t>(P_TILE_ELEMS));
+                AscendC::DataCopy(gP_[pRelayOffset], pUb_, static_cast<int32_t>(activeElems));
                 GbsaArch20Sync::Mte3ToMte2();
-                cube_.LoadPFromGm(gP_, pRelayOffset, P_TILE_ELEMS);
+                cube_.LoadPFromGm(gP_, pRelayOffset, activeElems, zeroScratchGm_);
 
                 cube_.PvRounds(oUb_);
-                rescale_.Accumulate(oUb_, softmax_.AlphaRows(), tile == 0U);
+                if (tile == 0U) {
+                    rescale_.AccumulateFirst(oUb_);
+                } else {
+                    rescale_.Accumulate(oUb_, softmax_.Alpha());
+                }
             }
             // Final rows: divide by the running sum (0 for fully masked rows).
-            rescale_.Normalize(softmax_.FinalRows());
+            rescale_.NormalizeInterleaved(softmax_.InvSumInterleaved());
             rescale_.StoreRows(gO_, gmOffsetO + static_cast<uint64_t>(rowBase / groupSize) * tokenStride,
                                tokenStride, embed, groupSize, rowsThis);
         }

@@ -23,6 +23,8 @@
 #include "opdev/op_log.h"
 #include "opdev/platform.h"
 #include <algorithm>
+#include <array>
+#include <mutex>
 #include <cmath>
 #include <initializer_list>
 #include <string>
@@ -43,6 +45,47 @@ constexpr uint32_t GBSA_A8C4_MAX_Q_SEQ_LEN = 16U;
 constexpr uint32_t GBSA_A8C4_MAX_KV_HEADS_PA_BBND_BSND_TND = 5U;
 
 static constexpr int64_t LSE_OUT = 1;
+
+static constexpr uint64_t AlignUpU64(uint64_t value, uint64_t alignment)
+{
+    return alignment == 0U ? value : (value + alignment - 1U) / alignment * alignment;
+}
+
+// Per-device read-only zero source used for the arch20 barrier clear D2D copy.
+// Device-to-device copies require 64-byte aligned source/destination addresses.
+constexpr size_t kArch20ZeroSourceBytes = 4096U;
+constexpr int32_t kArch20MaxZeroSourceDevices = 64;
+struct Arch20ZeroSourceSlot {
+    std::mutex mutex;
+    void* ptr = nullptr;
+    bool ready = false;
+};
+static std::array<Arch20ZeroSourceSlot, kArch20MaxZeroSourceDevices> gArch20ZeroSources;
+
+static void* GetArch20ZeroSource(int32_t deviceId)
+{
+    if (deviceId < 0 || deviceId >= kArch20MaxZeroSourceDevices) {
+        return nullptr;
+    }
+    Arch20ZeroSourceSlot& slot = gArch20ZeroSources[static_cast<size_t>(deviceId)];
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    if (!slot.ready) {
+        void* raw = nullptr;
+        if (aclrtMalloc(&raw, kArch20ZeroSourceBytes + 64U, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+            raw == nullptr) {
+            return nullptr;
+        }
+        const uintptr_t aligned =
+            (reinterpret_cast<uintptr_t>(raw) + 63U) & ~static_cast<uintptr_t>(63U);
+        void* ptr = reinterpret_cast<void*>(aligned);
+        if (aclrtMemset(ptr, kArch20ZeroSourceBytes, 0, kArch20ZeroSourceBytes) != ACL_SUCCESS) {
+            return nullptr;
+        }
+        slot.ptr = ptr;
+        slot.ready = true;
+    }
+    return slot.ptr;
+}
 static constexpr int64_t MXFP8_QUANT_TYPE = 6;
 static constexpr int64_t GBSA_QUANT_TYPE_A4C4 = 4;
 
@@ -740,17 +783,56 @@ __attribute__((visibility("default"))) aclnnStatus aclnnGenericBlockSparseAttent
     // Ascend310P (dav-m200 / arch20) only: the arch20 kernel synchronizes its fuse
     // cores through the SoftSyncAll GM+UB barrier, whose GM counter must start at
     // zero. The workspace comes from the device caching allocator and is recycled
-    // across launches, so clear it on the launch stream before the executor enqueues
-    // the kernel. Every arch20 workspace region (P relay, zero scratch, barrier, FD
-    // partials) is written before it is read, so clearing the whole workspace is
-    // safe and guarantees the barrier contract.
+    // across launches. Only the barrier words need a host clear: every other
+    // arch20 workspace region (P relay, zero scratch, FD partials) is written
+    // before it is read. The platform reservation region is not used by the
+    // kernel and must not be cleared.
     if (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2002 && workspace != nullptr &&
         workspaceSize != 0U) {
-        const aclError clearRet = aclrtMemsetAsync(workspace, workspaceSize, 0, workspaceSize, stream);
-        if (clearRet != ACL_SUCCESS) {
-            OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "GenericBlockSparseAttention workspace clear failed: ret=%d.",
-                    static_cast<int32_t>(clearRet));
-            return ACLNN_ERR_INNER;
+        // CANN dav-m200 reserves a 2 MiB platform prefix in every operator
+        // workspace (AscendC::GetUserWorkspace adds RESERVED_WORKSPACE).
+        // Only the arch20 soft-barrier words in the user region need a host
+        // clear: P relay, zero scratch and FD partials are written before read.
+        constexpr uint64_t kReservedBytes = 2ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kBlockDim = 8ULL; // Ascend310P3 fuse-core launch grid
+        constexpr uint64_t kPRelayBytes = kBlockDim * 16ULL * 512ULL * sizeof(uint16_t);
+        constexpr uint64_t kZeroOffset = AlignUpU64(kPRelayBytes, 512ULL);
+        constexpr uint64_t kZeroBytes = kBlockDim * (32ULL * 1024ULL);
+        constexpr uint64_t kBarrierOffset = AlignUpU64(kZeroOffset + kZeroBytes, 32ULL);
+        constexpr uint64_t kBarrierBytes = kBlockDim * 8ULL * sizeof(int32_t);
+        uint64_t clearOffset = 0U;
+        uint64_t clearBytes = workspaceSize;
+        if (workspaceSize > kReservedBytes) {
+            if (kBarrierOffset <= workspaceSize - kReservedBytes &&
+                kBarrierBytes <= workspaceSize - kReservedBytes - kBarrierOffset) {
+                clearOffset = kReservedBytes + kBarrierOffset;
+                clearBytes = kBarrierBytes;
+            } else {
+                clearOffset = kReservedBytes;
+                clearBytes = workspaceSize - kReservedBytes;
+            }
+        }
+        bool cleared = false;
+        if (clearBytes <= kArch20ZeroSourceBytes) {
+            int32_t deviceId = 0;
+            if (aclrtGetDevice(&deviceId) == ACL_SUCCESS) {
+                void* zeroSource = GetArch20ZeroSource(deviceId);
+                if (zeroSource != nullptr) {
+                    const aclError copyRet = aclrtMemcpyAsync(static_cast<uint8_t*>(workspace) + clearOffset,
+                                                              workspaceSize - clearOffset, zeroSource,
+                                                              clearBytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+                    cleared = (copyRet == ACL_SUCCESS);
+                }
+            }
+        }
+        if (!cleared) {
+            const aclError clearRet = aclrtMemsetAsync(static_cast<uint8_t*>(workspace) + clearOffset,
+                                                       workspaceSize - clearOffset, 0, clearBytes, stream);
+            if (clearRet != ACL_SUCCESS) {
+                OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "GenericBlockSparseAttention workspace clear failed: ret=%d.",
+                        static_cast<int32_t>(clearRet));
+                return ACLNN_ERR_INNER;
+            }
         }
     }
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);

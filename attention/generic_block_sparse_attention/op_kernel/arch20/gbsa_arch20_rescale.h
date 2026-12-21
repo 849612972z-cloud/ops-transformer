@@ -43,31 +43,44 @@ public:
         oAcc_ = oAccBuf_.Get<float>();
         oOut_ = oOutBuf_.Get<half>();
         alphaNz_ = alphaNzBuf_.Get<float>();
-        AscendC::Duplicate(oAcc_, 0.0F, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        // BeginTask() clears oAcc_ before every task/chunk, so Init() must not
+        // spend a second full-tile clear + barrier on the first task.
     }
 
     __aicore__ inline void BeginTask()
     {
         AscendC::Duplicate(oAcc_, 0.0F, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     // O_acc = O_acc * alpha + O_tmp. Both operands are padded NZ fp32 images.
     // The first tile copies O_tmp: O_acc starts at zeros and alpha is exactly 0,
     // so the generic path would also work, but the copy avoids 0 * NaN.
-    __aicore__ inline void Accumulate(const AscendC::LocalTensor<float>& oTmp,
-                                      const AscendC::LocalTensor<float>& alpha, bool firstTile)
+    __aicore__ inline void AccumulateFirst(const AscendC::LocalTensor<float>& oTmp)
     {
-        if (firstTile) {
-            AscendC::Muls(oAcc_, oTmp, 1.0F, static_cast<int32_t>(O_TILE_ELEMS));
-            GbsaArch20Sync::StageBarrier();
-            return;
+        AscendC::Muls(oAcc_, oTmp, 1.0F, static_cast<int32_t>(O_TILE_ELEMS));
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    // `alphaVec` is softmax's interleaved 32-slot row vector (value at lane 2r).
+    // Read the values directly into the NZ broadcast instead of compacting to a
+    // contiguous 16-float vector first: saves one scalar UB round-trip, one
+    // V->S/S->V pair, and one stage barrier per KV tile.
+    __aicore__ inline void Accumulate(const AscendC::LocalTensor<float>& oTmp,
+                                      const AscendC::LocalTensor<float>& alphaVec)
+    {
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        constexpr uint64_t maskCount = static_cast<uint64_t>(Q_ROWS_PAD);
+        constexpr uint8_t repeats = static_cast<uint8_t>(O_TILE_ELEMS / NZ_FRACTAL_ELEMS); // 16
+        for (uint32_t r = 0; r < Q_ROWS_PAD; ++r) {
+            const float value = alphaVec.GetValue(static_cast<int32_t>(2U * r));
+            AscendC::Duplicate(alphaNz_[r * 16U], value, maskCount, repeats, 1U, 32U);
         }
-        BroadcastRowsToNz(alpha);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Mul(oAcc_, oAcc_, alphaNz_, static_cast<int32_t>(O_TILE_ELEMS));
         AscendC::Add(oAcc_, oAcc_, oTmp, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     // O_acc *= invL (row-wise, contiguous 16-float reciprocal from the softmax).
@@ -75,7 +88,24 @@ public:
     {
         BroadcastRowsToNz(invL);
         AscendC::Mul(oAcc_, oAcc_, alphaNz_, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    // Normalize O from softmax's interleaved 32-slot vector (value at lane 2r),
+    // avoiding the contiguous compaction pass in FinalRows().
+    __aicore__ inline void NormalizeInterleaved(const AscendC::LocalTensor<float>& invVec)
+    {
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        constexpr uint64_t maskCount = static_cast<uint64_t>(Q_ROWS_PAD);
+        constexpr uint8_t repeats = static_cast<uint8_t>(O_TILE_ELEMS / NZ_FRACTAL_ELEMS); // 16
+        for (uint32_t r = 0; r < Q_ROWS_PAD; ++r) {
+            const float value = invVec.GetValue(static_cast<int32_t>(2U * r));
+            AscendC::Duplicate(alphaNz_[r * 16U], value, maskCount, repeats, 1U, 32U);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(oAcc_, oAcc_, alphaNz_, static_cast<int32_t>(O_TILE_ELEMS));
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     // fp16 store of `rows` rows. Row r maps to
@@ -86,7 +116,7 @@ public:
                                      uint64_t headStride, uint32_t groupSize, uint32_t rows)
     {
         AscendC::Cast(oOut_, oAcc_, AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        GbsaArch20Sync::VToMte3();
         for (uint32_t row = 0; row < rows; ++row) {
             const uint64_t offset = baseOffset + static_cast<uint64_t>(row / groupSize) * tokenStride +
                                     static_cast<uint64_t>(row % groupSize) * headStride;
@@ -100,7 +130,7 @@ public:
                                       uint64_t headStride, uint32_t groupSize, uint32_t rows)
     {
         AscendC::Duplicate(oAcc_, 0.0F, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
         StoreRows(gO, baseOffset, tokenStride, headStride, groupSize, rows);
     }
 
@@ -115,7 +145,8 @@ public:
             AscendC::DataCopy(gPartialO[partialOOffset + static_cast<uint64_t>(row) * HEAD_DIM], oAcc_[row * 16U],
                               AscendC::DataCopyParams(static_cast<uint16_t>(HEAD_DIM / 16U), 2U, 30U, 0U));
         }
-        GbsaArch20Sync::StageBarrier();
+        // Both stores use the MTE3 pipe in order; only the final barrier is needed
+        // to keep a following task from overwriting oAcc_/lseVec before MTE3 reads.
         const uint32_t lseCount = RoundUpU32(rows, 8U);
         AscendC::DataCopy(gPartialLse[partialLseOffset], lseVec, static_cast<int32_t>(lseCount));
         GbsaArch20Sync::StageBarrier();
@@ -126,10 +157,9 @@ public:
                                                uint64_t partialLseOffset, uint32_t rows)
     {
         AscendC::Duplicate(oAcc_, 0.0F, static_cast<int32_t>(O_TILE_ELEMS));
-        GbsaArch20Sync::StageBarrier();
         AscendC::LocalTensor<float> neutral = alphaNz_; // scratch: first `rows` floats
         AscendC::Duplicate(neutral, NEG_INF_VALUE, static_cast<int32_t>(RoundUpU32(rows, 8U)));
-        GbsaArch20Sync::StageBarrier();
+        GbsaArch20Sync::VToMte3();
         StorePartial(gPartialO, gPartialLse, partialOOffset, partialLseOffset, neutral, rows);
     }
 
@@ -150,7 +180,7 @@ private:
             const float value = rowVec.GetValue(static_cast<int32_t>(r));
             AscendC::Duplicate(alphaNz_[r * 16U], value, maskCount, repeats, 1U, 32U);
         }
-        GbsaArch20Sync::StageBarrier();
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     TPipe* pipe_ = nullptr;
