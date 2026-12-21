@@ -145,9 +145,11 @@ private:
         __gm__ uint8_t* user = AscendC::GetUserWorkspace(params.workSpace);
         gPartialLse_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(user + tiling_.fdPartialLseOffset));
         gPartialO_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(user + tiling_.fdPartialOOffset));
-        gP_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(user + tiling_.mm1OutSize));
-        zeroScratchGm_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(user + tiling_.arch20ZeroScratchOffset),
-                                       ZERO_SCRATCH_BYTES / sizeof(half));
+        gP_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(user));
+        zeroScratchGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ half*>(user + tiling_.arch20ZeroScratchOffset +
+                                           static_cast<uint64_t>(AscendC::GetBlockIdx()) * ZERO_SCRATCH_BYTES),
+            ZERO_SCRATCH_BYTES / sizeof(half));
         barrierGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(user + tiling_.arch20BarrierOffset),
                                    BARRIER_WORDS_PER_CORE * 8U);
     }
@@ -355,27 +357,35 @@ private:
             gVHead.SetGlobalBuffer(vPtr_ + static_cast<uint64_t>(kvHeadIdx) * embed,
                                    static_cast<uint32_t>(tiling_.totalKvTokens * tiling_.kvHeads *
                                                          tiling_.embeddingSize));
+            cube_.EnsureKL1Initialized(tileTokens, zeroScratchGm_);
             cube_.GatherK(gKHead, gBatchBlockTable, gExplicitIdx, firstSlotRel, explicitInTile, 0U, blockY, strideKVRow,
                           kPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, residualBlockId,
                           residualRows);
+            cube_.CommitKL1Coverage(tileTokens);
+            cube_.EnsureVL1Initialized(tileTokens, zeroScratchGm_);
             cube_.GatherV(gVHead, gBatchBlockTable, gExplicitIdx, firstSlotRel, explicitInTile, 0U, blockY, strideKVRow,
                           vPageStride, yBlockNum, kvSeqlen, pageTokensLog2, explicitBlockCount, residualBlockId,
                           residualRows);
 
-            cube_.QkRounds(sUb_);
+            cube_.QkRounds(sUb_, tileTokens);
             softmax_.Process(sUb_, pUb_, tileTokens, tiling_.scaleValue);
 
             // P relay: fp16 NZ UB -> raw NZ GM -> raw NZ L1 (probe-proven route).
+            // Relay only the active columns; LoadPFromGm keeps the L1 tail zero.
+            const uint32_t activeElems = RoundUpU32(tileTokens, 16U) * Q_ROWS_PAD;
             GbsaArch20Sync::VToMte3();
-            AscendC::DataCopy(gP_[pRelayOffset], pUb_, static_cast<int32_t>(P_TILE_ELEMS));
+            AscendC::DataCopy(gP_[pRelayOffset], pUb_, static_cast<int32_t>(activeElems));
             GbsaArch20Sync::Mte3ToMte2();
-            cube_.LoadPFromGm(gP_, pRelayOffset, P_TILE_ELEMS);
+            cube_.LoadPFromGm(gP_, pRelayOffset, activeElems, zeroScratchGm_);
 
             cube_.PvRounds(oUb_);
-            // AlphaRows() compacts the interleaved (lane 2r) rescale vector; the raw
-            // Alpha() image would broadcast lane r as row r and scramble rows >= 1 on
-            // every tile after the first.
-            rescale_.Accumulate(oUb_, softmax_.AlphaRows(), tile == 0U);
+            // Accumulate reads the interleaved (lane 2r) alpha directly. The first
+            // tile only copies O_tmp, so avoid the alpha broadcast entirely.
+            if (tile == 0U) {
+                rescale_.AccumulateFirst(oUb_);
+            } else {
+                rescale_.Accumulate(oUb_, softmax_.Alpha());
+            }
         }
 
         // O = sum(exp(S-m)V) is unnormalized until the last tile: divide by the
@@ -387,13 +397,13 @@ private:
             // LSE (m + ln l) is rebuilt and shipped. Building the LSE before Normalize
             // left StorePartial writing 1/l instead of the LSE, which scrambled the
             // combine weights.
-            rescale_.Normalize(softmax_.FinalRows());
+            rescale_.NormalizeInterleaved(softmax_.InvSumInterleaved());
             const AscendC::LocalTensor<float> lseVec = softmax_.PartialLse();
             const uint64_t partialOOffset = static_cast<uint64_t>(fdPartialTaskId) * groupSize * embed;
             const uint64_t partialLseOffset = static_cast<uint64_t>(fdPartialTaskId) * tiling_.fdLseSubStride;
             rescale_.StorePartial(gPartialO_, gPartialLse_, partialOOffset, partialLseOffset, lseVec, groupSize);
         } else {
-            rescale_.Normalize(softmax_.FinalRows());
+            rescale_.NormalizeInterleaved(softmax_.InvSumInterleaved());
             rescale_.StoreRows(gO_, gmOffsetO, headStride, headStride, groupSize, groupSize);
         }
     }

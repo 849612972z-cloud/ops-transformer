@@ -83,18 +83,55 @@ public:
         GbsaArch20Sync::StageBarrier();
     }
 
-    // Zero the Q/K/V L1 buffers once per kernel through a per-core 32 KiB GM
-    // scratch so that stale/non-finite L1 bytes can never reach a matmul operand
-    // (masked S columns and zero P columns would otherwise turn +inf/NaN into NaN).
+    // Initialize the per-core 32 KiB GM zero scratch and clear Q L1 once per
+    // kernel. K/V L1 are initialized lazily per tile (see EnsureKL1Initialized /
+    // EnsureVL1Initialized): a full first tile overwrites all 512 rows, and a
+    // 16-aligned partial tile never reads K columns beyond its active prefix.
     __aicore__ inline void ZeroL1(AscendC::LocalTensor<float> zeroUb, AscendC::GlobalTensor<half> scratchGm,
                                   AscendC::LocalTensor<half> scratchUb)
     {
         AscendC::Duplicate(zeroUb, 0.0F, static_cast<int32_t>(ZERO_SCRATCH_BYTES / sizeof(float)));
         GbsaArch20Sync::VToMte3();
-        ZeroRegionHalf(qL1_, Q_ROWS_PAD * HEAD_DIM * sizeof(half), zeroUb, scratchGm, scratchUb);
-        ZeroRegionHalf(kL1_, KV_TILE_TOKENS * HEAD_DIM * sizeof(half), zeroUb, scratchGm, scratchUb);
-        ZeroRegionHalf(vL1_, KV_TILE_TOKENS * HEAD_DIM * sizeof(half), zeroUb, scratchGm, scratchUb);
+        // Fill the per-core 32 KiB GM scratch once, then reuse it for every L1
+        // region/chunk. Re-writing the identical zero scratch per chunk burned
+        // ~16 redundant UB->GM copies per core at kernel start.
+        AscendC::DataCopy(scratchGm, scratchUb, static_cast<int32_t>(ZERO_SCRATCH_BYTES / sizeof(half)));
+        GbsaArch20Sync::Mte3ToMte2();
+        ZeroRegionHalf(qL1_, Q_ROWS_PAD * HEAD_DIM * sizeof(half), scratchGm);
         GbsaArch20Sync::StageBarrier();
+    }
+
+    // K L1 rows [0, kL1HighWater_) are known to contain finite data (GatherK
+    // writes a finite prefix; a full clear makes all 512 rows finite). QK only
+    // needs rows < activeColumns for valid columns; a partial 16-column fractal
+    // (tileTokens % 16 != 0) also reads its tail columns and must not see NaN.
+    __aicore__ inline void EnsureKL1Initialized(uint32_t tileTokens, const AscendC::GlobalTensor<half>& scratchGm)
+    {
+        const uint32_t activeColumns = RoundUpU32(tileTokens, 16U);
+        if ((tileTokens % 16U) != 0U && activeColumns > kL1HighWater_) {
+            ZeroRegionHalf(kL1_, KV_TILE_TOKENS * HEAD_DIM * sizeof(half), scratchGm);
+            kL1HighWater_ = KV_TILE_TOKENS;
+        }
+    }
+
+    __aicore__ inline void CommitKL1Coverage(uint32_t tileTokens)
+    {
+        if (kL1HighWater_ < KV_TILE_TOKENS && tileTokens > kL1HighWater_) {
+            kL1HighWater_ = tileTokens;
+        }
+    }
+
+    // PV reads all 512 V rows; rows not overwritten by GatherV must be finite
+    // so that zero P columns cannot turn stale NaN into NaN. A full 512-token
+    // gather initializes every row; otherwise clear V once lazily.
+    __aicore__ inline void EnsureVL1Initialized(uint32_t tileTokens, const AscendC::GlobalTensor<half>& scratchGm)
+    {
+        if (!vL1FullyFinite_) {
+            if (tileTokens != KV_TILE_TOKENS) {
+                ZeroRegionHalf(vL1_, KV_TILE_TOKENS * HEAD_DIM * sizeof(half), scratchGm);
+            }
+            vL1FullyFinite_ = true;
+        }
     }
 
     // Q: groupSize rows of the packed GQA head group, ND -> L1 NZ (A operand).
@@ -174,26 +211,39 @@ public:
     }
 
     // P relay tail: raw NZ fp16 bytes GM -> L1 (probe-proven route).
-    __aicore__ inline void LoadPFromGm(const AscendC::GlobalTensor<half>& gP, uint64_t gmOffset, uint32_t elems)
+    // Only the active prefix is copied from GM; any P L1 columns that were
+    // populated by a previous/larger tile but are now inactive are cleared from
+    // the per-core zero scratch. Track the high-water mark of possibly non-zero
+    // P L1 content so constant-active tiles pay the tail clear only once.
+    __aicore__ inline void LoadPFromGm(const AscendC::GlobalTensor<half>& gP, uint64_t gmOffset, uint32_t activeElems,
+                                       const AscendC::GlobalTensor<half>& zeroScratch)
     {
-        AscendC::DataCopy(pL1_, gP[gmOffset], static_cast<int32_t>(elems));
+        AscendC::DataCopy(pL1_, gP[gmOffset], static_cast<int32_t>(activeElems));
+        if (activeElems < pL1NonZeroHigh_) {
+            AscendC::DataCopy(pL1_[activeElems], zeroScratch,
+                              static_cast<int32_t>(pL1NonZeroHigh_ - activeElems));
+        }
+        pL1NonZeroHigh_ = activeElems;
         GbsaArch20Sync::Mte2ToMte1();
     }
 
     // QK rounds. Each round writes baseN columns of the padded NZ image into
     // sUb at the round's cumulative offset, so the round outputs concatenate into
     // one full [ceil16(M), 512] NZ buffer (n-block-major order is preserved).
-    __aicore__ inline void QkRounds(AscendC::LocalTensor<float> sUb)
+    __aicore__ inline void QkRounds(AscendC::LocalTensor<float> sUb, uint32_t validCols)
     {
-        const int32_t rounds = static_cast<int32_t>(qkTiling_->singleCoreN / qkTiling_->baseN);
-        const uint32_t roundElems = NzNzStride(Q_ROWS_PAD) * static_cast<uint32_t>(qkTiling_->baseN) / 16U;
+        const uint32_t baseN = static_cast<uint32_t>(qkTiling_->baseN);
+        const uint32_t rounds = static_cast<uint32_t>(qkTiling_->singleCoreN) / baseN;
+        const uint32_t neededRounds = (validCols + baseN - 1U) / baseN;
+        const uint32_t loopRounds = MinU32(rounds, neededRounds);
+        const uint32_t roundElems = NzNzStride(Q_ROWS_PAD) * baseN / 16U;
         qk_.SetOrgShape(static_cast<int32_t>(Q_ROWS_PAD), static_cast<int32_t>(KV_TILE_TOKENS),
                         static_cast<int32_t>(HEAD_DIM), static_cast<int32_t>(HEAD_DIM));
         qk_.SetTensorA(qL1_, false);
         qk_.SetTensorB(kL1_, true);
-        for (int32_t round = 0; round < rounds; ++round) {
+        for (uint32_t round = 0U; round < loopRounds; ++round) {
             qk_.Iterate();
-            qk_.template GetTensorC<true>(sUb[static_cast<uint32_t>(round) * roundElems], 0, true);
+            qk_.template GetTensorC<true>(sUb[round * roundElems], 0, true);
             GbsaArch20Sync::StageBarrier();
         }
     }
@@ -253,20 +303,14 @@ private:
     }
 
     __aicore__ inline void ZeroRegionHalf(const AscendC::LocalTensor<half>& dst, uint32_t bytes,
-                                          AscendC::LocalTensor<float> zeroUb, AscendC::GlobalTensor<half> scratchGm,
-                                          AscendC::LocalTensor<half> scratchUb)
+                                          AscendC::GlobalTensor<half> scratchGm)
     {
         constexpr uint32_t CHUNK = ZERO_SCRATCH_BYTES;
         const uint32_t chunkElems = CHUNK / sizeof(half);
-        // `zeroUb` (float, 32 KiB) and `scratchUb` alias the same UB bytes; the
-        // zero pattern is written once and re-used for every chunk.
         const uint32_t totalElems = bytes / sizeof(half);
         for (uint32_t off = 0; off < totalElems; off += chunkElems) {
             const uint32_t elems = MinU32(chunkElems, totalElems - off);
-            AscendC::DataCopy(scratchGm, scratchUb, static_cast<int32_t>(elems));
-            GbsaArch20Sync::StageBarrier();
             AscendC::DataCopy(dst[off], scratchGm, static_cast<int32_t>(elems));
-            GbsaArch20Sync::StageBarrier();
         }
     }
 
@@ -283,6 +327,9 @@ private:
     AscendC::LocalTensor<half> vL1_;
     QkMatmul qk_;
     PvMatmul pv_;
+    uint32_t pL1NonZeroHigh_ = P_TILE_ELEMS;
+    uint32_t kL1HighWater_ = 0U;
+    bool vL1FullyFinite_ = false;
 };
 
 } // namespace GbsaKernelArch20

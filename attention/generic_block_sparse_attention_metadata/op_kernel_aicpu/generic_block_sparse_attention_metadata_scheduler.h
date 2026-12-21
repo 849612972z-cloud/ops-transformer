@@ -360,10 +360,23 @@ inline bool ShouldBuildDecodeSchedule(const ScheduleInput& input, const Schedule
         input.qBlockStorageNum * input.numKvHeads < input.aicCoreNum) {
         return false;
     }
+    // FP16 packed decode on 310P with four long base tasks: the default
+    // base-task gate would split only when fewer than 30% of the cores are
+    // needed, so four tasks on an eight-core grid stay on four cores. Let all
+    // four tasks share the cores when every task has enough KV work (covers
+    // both groupSize=4 QSA and groupSize=8 decode). arch20 pads M to 16 rows
+    // for every groupSize <= 16, so the split benefit is the same.
+    const bool longQsaDecode = input.quantType == 0 && input.maskType == 1 &&
+        input.headDim == 256 && input.blockShapeY == 4 && input.blockIndexStride == 512 &&
+        input.isPackedGQA == 1 && result.groupSize > 0 && result.groupSize <= 16 &&
+        input.numKvHeads == 1 && input.maxQSeqLen == 1 && input.aicCoreNum == 8 &&
+        result.saTotalTaskNum == 4 &&
+        std::all_of(input.validBlockNums.begin(), input.validBlockNums.end(),
+                    [](int64_t blocks) { return blocks >= 512; });
     const bool fdShapeSupported =
         mxfp4ShapeSupported && mxfp8ShapeSupported && input.headDim > 0 && input.headDim <= 512 &&
         input.blockIndexStride >= 12 && result.groupSize > 0 && result.groupSize <= 128 && result.saTotalTaskNum > 0 &&
-        static_cast<uint64_t>(result.saTotalTaskNum) * 10U < static_cast<uint64_t>(input.aicCoreNum) * 3U;
+        (longQsaDecode || static_cast<uint64_t>(result.saTotalTaskNum) * 10U < static_cast<uint64_t>(input.aicCoreNum) * 3U);
     if (input.maskType == 3 || !fdShapeSupported || totalSplitTaskNum <= result.saUsedCoreNum || totalCost == 0U ||
         totalValidBlockNum == 0U) {
         return false;

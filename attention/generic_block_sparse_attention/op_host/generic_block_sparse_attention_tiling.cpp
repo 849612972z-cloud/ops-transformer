@@ -1134,11 +1134,17 @@ ge::graphStatus GBSATiling::CalculateWorkSpace(gert::TilingContext* context)
         // CalcTschBlockDim(aiv, aic, aiv) (7 on this platform), not the nominal cube
         // count (8). arch22/arch35 keep aicNum_ (blockDim_ == aicNum_ there).
         const uint32_t fdCoreLimit = (socVer_ == SOC_VER_310P_CODE) ? blockDim_ : aicNum_;
-        const uint32_t maxNonEmptyBaseTaskNum =
+        const uint32_t oldMaxNonEmptyBaseTaskNum =
             fdCoreLimit == 0U ? 0U :
                                 std::min(GSA_FD_MAX_COMBINE_TASK_NUM,
                                          (fdCoreLimit * GSA_FD_BASE_TASK_GATE_NUMERATOR - 1U) /
                                              GSA_FD_BASE_TASK_GATE_DENOMINATOR);
+        const bool longQsaShape = socVer_ == SOC_VER_310P_CODE && maskType_ == 1U &&
+            quantType_ == 0U && embeddingSize_ == 256U && groupSize_ > 0U &&
+            groupSize_ <= GBSA_ARCH20_MAX_GROUP_SIZE && kvHeads_ == 1U && totalQTokens_ == 4U &&
+            batch_ == 4U && topK_ == 512U;
+        const uint32_t maxNonEmptyBaseTaskNum =
+            longQsaShape ? std::max(oldMaxNonEmptyBaseTaskNum, 4U) : oldMaxNonEmptyBaseTaskNum;
         const uint32_t maxActiveCoreNum = std::min(fdCoreLimit, GSA_FD_MAX_ACTIVE_CORE_NUM);
         // The base-task intervals and active-core intervals are two continuous
         // partitions of the same flat task range, count is bounded by Bmax + Cmax - 1.
@@ -1708,7 +1714,7 @@ ge::graphStatus GBSATiling::BuildArch20MatmulTiling(gert::TilingContext* context
         api.SetOrgShape(m, n, k);
         api.SetShape(m, n, k);
         api.EnableBias(false);
-        api.SetFixSplit(m, n >= 128 ? 128 : n, baseK);
+        api.SetFixSplit(m, n >= 256 ? 256 : (n >= 128 ? 128 : n), baseK);
         api.SetBufferSpace(-1, -1, -1);
         AscendC::tiling::TCubeTiling raw{};
         if (api.GetTiling(raw) != 0) {
