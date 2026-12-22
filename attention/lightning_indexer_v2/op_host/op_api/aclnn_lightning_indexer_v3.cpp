@@ -14,9 +14,15 @@
  * TopK source 模式）属性与输出，内部复用 LightningIndexerV2 算子的 inner 接口。
  */
 
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <mutex>
 #include <string.h>
+#include <utility>
 #include <vector>
 #include "graph/types.h"
+#include "acl/acl_rt.h"
 #include "aclnn_lightning_indexer_v3.h"
 
 #include "opdev/make_op_executor.h"
@@ -25,6 +31,7 @@
 #include "opdev/tensor_view_utils.h"
 #include "opdev/op_def.h"
 #include "opdev/op_log.h"
+#include "opdev/platform.h"
 #include "opdev/shape_utils.h"
 #include "opdev/common_types.h"
 #include "opdev/data_type_utils.h"
@@ -133,9 +140,157 @@ aclnnStatus aclnnLightningIndexerV3GetWorkspaceSize(
         sparseValues, candidateBlockIndices, candidateBlockLength, workspaceSize, executor);
 }
 
+
+// ---------------------------------------------------------------------------
+// Ascend310P (dav-m200 / arch20) SoftSyncAll barrier clear helper.
+//
+// The arch20 kernel synchronizes its fuse cores through the software SyncAll
+// GM barrier, whose per-core 32B slots (Li20Fix2BarrierWords(coreNum) =
+// 8*coreNum int32 words) are monotonic generation counters: each core reads
+// its own slot v, writes v+1 and polls until the sum reaches
+// totalBlocks*(v+1). All participating cores must start from the same
+// stale-free value (zero). The barrier is not reset at kernel exit, and a
+// direct-path launch (taskCount=1) never writes it, so a reused graph/workspace
+// that first runs a partial-path shape (taskCount>=2, hasPartialTiles_=true)
+// can see non-uniform stale bytes across cores and deadlock (507014 aicore
+// timeout). Clear only the barrier region plus the 32B tail, derived from the
+// actual tiling formula
+//   workspaceSize = libApiWs + 2*partialArrayBytes
+//                   + Li20Fix2BarrierWords(coreNum)*sizeof(int32_t) + 32,
+// never the 32 MiB partial arrays or the platform reservation prefix.
+//
+// Preferred clear mechanism is a D2D memcpy from a persistent 512B zero
+// source (one per (deviceId, aclrtContext), lazily initialized via synchronous
+// aclrtMalloc + aclrtMemset outside capture). On 310P a D2D 288B memcpy is a
+// ~1us MEMCPY_ASYNC task vs ~25-36us MemcopyAsync for aclrtMemsetAsync.
+// aclrtMemsetAsync remains the fallback whenever the zero source is not ready,
+// the stream is capturing without an initialized source, the capture query
+// fails, or alignment/size/API checks fail. Under ACLGraph capture the chosen
+// D2D node (or fallback memset) is captured and executes before the kernel on
+// every replay, covering first use, same-graph replay and cross-bucket reuse.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kArch20MaxFuseCores = 32U;
+constexpr uint64_t kArch20BarrierWordsPerCore = 8ULL;
+constexpr uint64_t kArch20BarrierTailBytes = 32ULL;
+constexpr size_t kArch20ZeroSourceBytes = 512U;
+constexpr uintptr_t kArch20D2DAlignBytes = 64U;
+
+static std::mutex& Arch20ZeroSourceMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+static std::map<std::pair<int32_t, uintptr_t>, void*>& Arch20ZeroSourceMap()
+{
+    static std::map<std::pair<int32_t, uintptr_t>, void*> sources;
+    return sources;
+}
+
+// The zero sources are intentionally never freed during process lifetime: a
+// 512B allocation per (deviceId, aclrtContext) is negligible, and an ACLGraph
+// captured with a source may replay after any context switch; freeing could
+// turn a stale context into a use-after-free. Entries are keyed by
+// (deviceId, aclrtContext) and never shared across devices or contexts.
+static void* LookupArch20ZeroSource(int32_t deviceId, uintptr_t context)
+{
+    std::lock_guard<std::mutex> lock(Arch20ZeroSourceMutex());
+    const auto& sources = Arch20ZeroSourceMap();
+    const auto it = sources.find(std::make_pair(deviceId, context));
+    return it == sources.end() ? nullptr : it->second;
+}
+
+// Call only outside stream capture (aclrtMalloc / synchronous aclrtMemset are
+// not capture-safe). Returns nullptr on any failure; caller falls back to
+// aclrtMemsetAsync.
+static void* InitArch20ZeroSource(int32_t deviceId, uintptr_t context)
+{
+    std::lock_guard<std::mutex> lock(Arch20ZeroSourceMutex());
+    auto& sources = Arch20ZeroSourceMap();
+    const auto key = std::make_pair(deviceId, context);
+    const auto it = sources.find(key);
+    if (it != sources.end()) {
+        return it->second;
+    }
+    void* ptr = nullptr;
+    if (aclrtMalloc(&ptr, kArch20ZeroSourceBytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS || ptr == nullptr) {
+        return nullptr;
+    }
+    if (aclrtMemset(ptr, kArch20ZeroSourceBytes, 0, kArch20ZeroSourceBytes) != ACL_SUCCESS) {
+        (void)aclrtFree(ptr);
+        return nullptr;
+    }
+    sources.emplace(key, ptr);
+    return ptr;
+}
+
+static aclnnStatus ClearArch20Barrier(void* workspace, uint64_t workspaceSize, aclrtStream stream, const char* opName)
+{
+    const uint32_t coreNum = std::max(op::GetCurrentPlatformInfo().GetCubeCoreNum(),
+                                      op::GetCurrentPlatformInfo().GetVectorCoreNum());
+    if (coreNum < 1U || coreNum > kArch20MaxFuseCores) {
+        OP_LOGE(ACLNN_ERR_INNER, "%s arch20 invalid fuse core count: %u.", opName, coreNum);
+        return ACLNN_ERR_INNER;
+    }
+    const uint64_t barrierBytes = kArch20BarrierWordsPerCore * static_cast<uint64_t>(coreNum) * sizeof(int32_t);
+    const uint64_t clearLen = barrierBytes + kArch20BarrierTailBytes;
+    if (workspaceSize < clearLen) {
+        OP_LOGE(ACLNN_ERR_INNER,
+                "%s arch20 workspace too small for barrier clear: workspaceSize=%llu clearLen=%llu.", opName,
+                static_cast<unsigned long long>(workspaceSize), static_cast<unsigned long long>(clearLen));
+        return ACLNN_ERR_INNER;
+    }
+    uint8_t* const dst = static_cast<uint8_t*>(workspace) + (workspaceSize - clearLen);
+    const bool dstAligned = (reinterpret_cast<uintptr_t>(dst) % kArch20D2DAlignBytes) == 0U;
+
+    int32_t deviceId = -1;
+    aclrtContext context = nullptr;
+    const bool haveKey = (aclrtGetDevice(&deviceId) == ACL_SUCCESS) &&
+                         (aclrtGetCurrentContext(&context) == ACL_SUCCESS) && (context != nullptr);
+
+    // Capture detection: only initialize/use the persistent zero source outside
+    // capture; inside ACTIVE capture use an already-cached source if available,
+    // otherwise keep the capture-safe aclrtMemsetAsync fallback so the first
+    // capture still clears the barrier (zero source initializes on the next
+    // non-capture launch). Any query failure/invalidated state stays on memset.
+    aclmdlRICaptureStatus captureStatus = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+    aclmdlRI modelRI = nullptr;
+    void* zeroSrc = nullptr;
+    if (aclmdlRICaptureGetInfo(stream, &captureStatus, &modelRI) == ACL_SUCCESS && haveKey) {
+        if (captureStatus == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE) {
+            zeroSrc = LookupArch20ZeroSource(deviceId, reinterpret_cast<uintptr_t>(context));
+        } else if (captureStatus == ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+            zeroSrc = InitArch20ZeroSource(deviceId, reinterpret_cast<uintptr_t>(context));
+        }
+    }
+    const bool canD2D = zeroSrc != nullptr && dstAligned && clearLen <= kArch20ZeroSourceBytes &&
+                        (reinterpret_cast<uintptr_t>(zeroSrc) % kArch20D2DAlignBytes) == 0U;
+    if (canD2D) {
+        const aclError copyRet = aclrtMemcpyAsync(dst, clearLen, zeroSrc, clearLen,
+                                                  ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+        if (copyRet == ACL_SUCCESS) {
+            return ACLNN_SUCCESS;
+        }
+    }
+    const aclError clearRet = aclrtMemsetAsync(dst, clearLen, 0, clearLen, stream);
+    if (clearRet != ACL_SUCCESS) {
+        OP_LOGE(ACLNN_ERR_INNER, "%s arch20 barrier clear failed: ret=%d.", opName,
+                static_cast<int32_t>(clearRet));
+        return ACLNN_ERR_INNER;
+    }
+    return ACLNN_SUCCESS;
+}
+
 aclnnStatus aclnnLightningIndexerV3(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
                                     const aclrtStream stream)
 {
+    if (op::GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_2002 && workspace != nullptr &&
+        workspaceSize != 0U) {
+        const aclnnStatus clearStatus = ClearArch20Barrier(workspace, workspaceSize, stream, "LightningIndexerV3");
+        if (clearStatus != ACLNN_SUCCESS) {
+            return clearStatus;
+        }
+    }
     return aclnnInnerLightningIndexerV2(workspace, workspaceSize, executor, stream);
 }
 
